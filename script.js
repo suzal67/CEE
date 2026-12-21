@@ -72,13 +72,14 @@ var timerId = null;
 
 // Free attempts are counted per device, so a new name/email cannot restart them.
 function syncAttempts() {
+  user.sets = user.sets || 0; user.setsTotal = user.setsTotal || 0;
+  if (!PLANS.some(function (p) { return p.id === user.plan; })) user.plan = null;
+  if (sbProfileSynced) { user.attempts = Math.max(0, user.attempts); return; }
   var used = store.get('cee_free_used') || 0;
   // Also count every test already saved in this browser (covers data from older versions).
   var saved = 0;
   Object.keys(users).forEach(function (k) { saved += (users[k].history || []).filter(function (e) { return e.source !== 'set'; }).length; });
   if (saved > used) { used = saved; store.set('cee_free_used', used); }
-  user.sets = user.sets || 0; user.setsTotal = user.setsTotal || 0;
-  if (!PLANS.some(function (p) { return p.id === user.plan; })) user.plan = null;
   user.attempts = Math.max(0, Math.min(user.attempts, 3 - used));
 }
 function saveUser() { users[user.email] = user; store.set('cee_users', users); }
@@ -91,45 +92,138 @@ function fmtDT(ts) { return new Date(ts).toLocaleString('en-GB', { day: '2-digit
 function fmtTime(s) { s = Math.max(0, s); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }
 function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
 
-// ---------- auth ----------
-var GCID = 'YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com'; // set your Google OAuth Web client ID
+// ---------- auth (Supabase + Google OAuth) ----------
+var SUPABASE_URL = 'YOUR_SUPABASE_URL'; // e.g. https://xxxxxxxxxxxx.supabase.co
+var SUPABASE_ANON_KEY = 'YOUR_SUPABASE_ANON_KEY'; // public anon/publishable key from Supabase API settings
+var sbConfigured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_URL.indexOf('YOUR_') !== 0 && SUPABASE_ANON_KEY.indexOf('YOUR_') !== 0 && SUPABASE_ANON_KEY.length > 20;
+var sb = (sbConfigured && window.supabase && typeof window.supabase.createClient === 'function')
+  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+  : null;
+var sbUser = null;
+var sbProfileSynced = false;
+
+function isDevMode() { return /[?&]dev\b/.test(location.search); }
+
 function gSetup() {
+  var err = document.getElementById('lerr');
+  var btn = document.getElementById('gloginbtn');
+  if (err) err.textContent = '';
+  if (!sb) {
+    if (err) err.textContent = 'Google sign-in via Supabase is not configured yet. Add your SUPABASE_URL and SUPABASE_ANON_KEY in script.js.';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Redirecting to Google…'; }
+  var redirectTo = location.origin + location.pathname;
+  sb.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo: redirectTo,
+      queryParams: { prompt: 'select_account' }
+    }
+  }).then(function (res) {
+    if (res && res.error) {
+      if (err) err.textContent = res.error.message || 'Google sign-in failed. Try again.';
+      if (btn) { btn.disabled = false; btn.innerHTML = gBtnInner(); }
+    }
+  }).catch(function () {
+    if (err) err.textContent = 'Google sign-in failed. Check your connection and try again.';
+    if (btn) { btn.disabled = false; btn.innerHTML = gBtnInner(); }
+  });
+}
+
+function devLogin() {
   var email = 'demo.student@gmail.com';
   user = users[email] || { name: 'Demo Student', email: email, plan: null, sets: 0, setsTotal: 0, attempts: 3, history: [] };
   syncAttempts(); saveUser(); store.set('cee_cur', email); showDash();
 }
-function initG() {
-  if (GCID.indexOf('YOUR_') === 0 || location.protocol === 'file:') return;
-  if (!window.google || !google.accounts) { setTimeout(initG, 200); return; }
-  var b = document.getElementById('gbtn'); if (!b) return;
-  google.accounts.id.initialize({ client_id: GCID, callback: login });
-  google.accounts.id.renderButton(b, { theme: 'filled_black', size: 'large', text: 'continue_with', width: 300 });
+
+function applySupabaseSession(session) {
+  if (!session || !session.user || !session.user.email) return Promise.resolve(false);
+  sbUser = session.user;
+  var email = session.user.email.toLowerCase();
+  var meta = session.user.user_metadata || {};
+  var displayName = meta.full_name || meta.name || email.split('@')[0];
+  user = users[email] || { name: displayName, email: email, plan: null, sets: 0, setsTotal: 0, attempts: 3, history: [] };
+  if (!user.name && displayName) user.name = displayName;
+  store.set('cee_cur', email);
+  return syncProfileFromSupabase().then(function () {
+    syncAttempts(); saveUser(); showDash();
+    return true;
+  });
 }
-function login(resp) {
-  var p, err = document.getElementById('lerr');
-  try { p = JSON.parse(decodeURIComponent(atob(resp.credential.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')).split('').map(function (c) { return '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2); }).join(''))); }
-  catch (x) { err.textContent = 'Google sign-in failed. Try again.'; return; }
-  if (!p.email || !(p.email_verified === true || p.email_verified === 'true')) { err.textContent = 'Use a verified Google account.'; return; }
-  var email = p.email.toLowerCase();
-  if (users[email]) user = users[email];
-  else user = { name: p.name || email.split('@')[0], email: email, plan: null, sets: 0, setsTotal: 0, attempts: 3, history: [] };
-  syncAttempts(); saveUser(); store.set('cee_cur', email);
-  showDash();
+
+function syncProfileFromSupabase() {
+  if (!sb || !sbUser) return Promise.resolve();
+  return sb.from('profiles').select('*').eq('id', sbUser.id).maybeSingle().then(function (res) {
+    if (res.error || !res.data) return;
+    var p = res.data;
+    sbProfileSynced = true;
+    user.name = p.name || user.name;
+    user.phone = p.phone || '';
+    user.district = p.district || '';
+    user.target = p.target || 'Not decided';
+    user.year = p.year || '';
+    user.plan = p.plan || null;
+    user.sets = p.sets_remaining || 0;
+    user.setsTotal = p.sets_total || 0;
+    user.attempts = Math.max(0, 3 - (p.free_attempts_used || 0));
+    if (Array.isArray(p.marks)) user.marks = p.marks;
+    if (p.streak_last) user.streak = { last: p.streak_last, count: p.streak_count || 0 };
+  }).catch(function () {});
 }
-function logout() { stopTimer(); T = null; user = null; store.set('cee_cur', null); showLogin(); }
+
+function gBtnInner() {
+  return '<svg width="20" height="20" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.6 5.9c4.4-4.1 7-10.1 7-17.6z"/><path fill="#FBBC05" d="M10.5 28.7a14.500 14.500 0 0 1 0-9.400l-7.900-6.100a24 24 0 0 0 0 21.600z"/><path fill="#34A853" d="M24 48c6.500 0 11.900-2.100 15.900-5.800l-7.600-5.900c-2.100 1.400-4.900 2.300-8.300 2.300-6.300 0-11.600-4.100-13.500-9.800l-7.900 6.100C6.500 42.600 14.600 48 24 48z"/></svg>Continue with Google';
+}
+
+function logout() {
+  stopTimer(); T = null; user = null; sbUser = null; sbProfileSynced = false; store.set('cee_cur', null);
+  if (sb) { sb.auth.signOut().finally(showLogin); }
+  else showLogin();
+}
 function resetDemo() { store.set('cee_free_used', 0); user.plan = null; user.sets = 0; user.setsTotal = 0; user.attempts = 3; user.history = []; saveUser(); showDash(); }
+
+// ---------- OMR marking sheet ----------
+function omrSheet(rows, max) {
+  var total = 0;
+  var body = rows.map(function (r) {
+    var delta = r.pick < 0 ? 0 : (r.pick === r.ans ? 1 : -0.25);
+    total += delta;
+    var pCls = r.pick < 0 ? 'skip' : (r.pick === r.ans ? 'ok' : 'no');
+    var pTxt = r.pick < 0 ? '0' : (r.pick === r.ans ? '+1' : '−0.25');
+    var bubbles = ['A', 'B', 'C', 'D'].map(function (ltr, k) {
+      var bCls = '';
+      if (r.pick === k) bCls = (k === r.ans ? ' ok' : ' no');
+      return '<span class="omr-b' + bCls + '">' + ltr + '</span>';
+    }).join('');
+    return '<div class="omr-row"><span class="omr-num">' + r.num + '</span><div class="omr-opts">' + bubbles + '</div><span class="omr-pts ' + pCls + '">' + pTxt + '</span></div>';
+  }).join('');
+  var scoreTxt = Number.isInteger(total) ? String(total) : total.toFixed(2);
+  return '<div class="omr-card" aria-label="OMR scoring breakdown">' + body +
+    '<div class="omr-foot"><span class="mu text-sm">Your score</span><div><span class="omr-score">' + scoreTxt + '</span> <span class="mu text-sm">out of ' + max + '</span></div></div></div>';
+}
+function omrDemo() {
+  return omrSheet([
+    { num: 1, pick: 1, ans: 1 },
+    { num: 2, pick: 3, ans: 0 },
+    { num: 3, pick: -1, ans: 2 },
+    { num: 4, pick: 0, ans: 0 }
+  ], 4);
+}
 
 // ---------- views ----------
 function showLogin() {
   $app.innerHTML =
-    '<div class="min-h-[85vh] grid gap-8 items-center">' +
+    '<div class="min-h-[85vh] grid gap-6 items-center">' +
     '<div><h1 class="text-4xl font-bold leading-tight">Practice the CEE the way you will sit it.</h1>' +
     '<p class="mu mt-4 text-lg max-w-md">Timed mock tests in Physics, Chemistry, Biology and MAT, with negative marking and a full explanation for every question.</p></div>' +
+    omrDemo() +
     '<div class="panel p-6 space-y-4"><h2 class="text-xl font-semibold">Sign in to start</h2>' +
     '<p class="mu text-sm">New students get 3 free test attempts. Only verified Google accounts can sign in.</p>' +
-    '<div id="gbtn" class="flex justify-center min-h-[44px]"><button class="btn w-full flex items-center justify-center gap-3" style="background:#fff;color:#1f1f1f" onclick="gSetup()"><svg width="20" height="20" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.6 5.9c4.4-4.1 7-10.1 7-17.6z"/><path fill="#FBBC05" d="M10.5 28.7a14.500 14.500 0 0 1 0-9.400l-7.900-6.100a24 24 0 0 0 0 21.600z"/><path fill="#34A853" d="M24 48c6.500 0 11.900-2.100 15.900-5.800l-7.600-5.900c-2.100 1.400-4.900 2.300-8.300 2.300-6.300 0-11.600-4.100-13.500-9.800l-7.900 6.100C6.500 42.600 14.600 48 24 48z"/></svg>Continue with Google</button></div>' +
-    '<p id="lerr" class="text-sm" style="color:var(--bad)" role="alert"></p></div><p class="text-sm mu"><a class="underline" href="?admin">Admin demo (concept)</a></p></div>';
-  initG();
+    '<div id="gbtn" class="flex justify-center min-h-[44px]"><button id="gloginbtn" class="btn w-full flex items-center justify-center gap-3" style="background:#fff;color:#1f1f1f" onclick="gSetup()">' + gBtnInner() + '</button></div>' +
+    '<p id="lerr" class="text-sm" style="color:var(--bad)" role="alert"></p>' +
+    (isDevMode() ? '<button class="ghost text-xs w-full" onclick="devLogin()">Dev preview (demo login)</button>' : '') +
+    '</div><p class="text-sm mu"><a class="underline" href="?admin">Admin demo (concept)</a></p></div>';
 }
 
 function header() {
@@ -271,14 +365,42 @@ function submitTest(auto) {
     score: r - w * 0.25, max: T.t.qs.length, right: r, wrong: w, skipped: s,
     answers: T.ans.slice(), auto: !!auto
   };
-  // Deduct on every submission: free attempts first, then paid sets.
-  syncAttempts();
-  if (user.attempts > 0) { user.attempts -= 1; store.set('cee_free_used', (store.get('cee_free_used') || 0) + 1); entry.source = 'free'; }
-  else if (user.sets > 0) { user.sets -= 1; entry.source = 'set'; }
-  else entry.source = 'none';
-  entry.freeLeft = user.attempts; entry.setsLeft = user.sets;
-  user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
-  showResult(entry.id);
+  var finishLocal = function () {
+    syncAttempts();
+    if (user.attempts > 0) { user.attempts -= 1; store.set('cee_free_used', (store.get('cee_free_used') || 0) + 1); entry.source = 'free'; }
+    else if (user.sets > 0) { user.sets -= 1; entry.source = 'set'; }
+    else entry.source = 'none';
+    entry.freeLeft = user.attempts; entry.setsLeft = user.sets;
+    user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
+    showResult(entry.id);
+  };
+  if (sb && sbUser && sbProfileSynced) {
+    sb.rpc('submit_test_attempt', {
+      p_test_id: entry.testId,
+      p_test_name: entry.testName,
+      p_score: entry.score,
+      p_max: entry.max,
+      p_right: entry.right,
+      p_wrong: entry.wrong,
+      p_skipped: entry.skipped,
+      p_answers: entry.answers,
+      p_auto: entry.auto
+    }).then(function (res) {
+      if (res && !res.error && res.data) {
+        entry.source = res.data.source;
+        entry.freeLeft = res.data.free_left;
+        entry.setsLeft = res.data.sets_left;
+        user.attempts = res.data.free_left;
+        user.sets = res.data.sets_left;
+        user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
+        showResult(entry.id);
+      } else {
+        finishLocal();
+      }
+    }).catch(finishLocal);
+    return;
+  }
+  finishLocal();
 }
 
 // ---------- result & review ----------
@@ -621,12 +743,14 @@ function showResult(id) {
   var t = TESTS.filter(function (e) { return e.id === x.testId; })[0];
   if (!t) { showDash(); return; }
   var pct = Math.round(Math.max(0, x.score) / x.max * 100);
+  var omrRows = t.qs.map(function (q, i) { return { num: i + 1, pick: x.answers[i], ans: q[3] }; });
   var h = header() +
     '<button class="ghost text-sm mb-4" onclick="showDash()">Back to dashboard</button>' + payNudge() +
     '<div class="panel p-5 mb-6"><div class="mu text-sm">' + esc(x.testName) + (x.auto ? ', submitted automatically when time ran out' : '') + '</div>' +
     '<div class="text-4xl font-bold mt-1">' + x.score.toFixed(2) + ' <span class="mu text-xl font-normal">out of ' + x.max + ' (' + pct + '%)</span></div>' +
     '<div class="flex flex-wrap gap-5 mt-3 text-sm"><span style="color:var(--ok)">' + x.right + ' right (+' + x.right + ')</span><span style="color:var(--bad)">' + x.wrong + ' wrong (−' + (x.wrong * 0.25).toFixed(2) + ')</span><span class="mu">' + x.skipped + ' skipped (0)</span></div>' +
     (x.setsLeft == null ? '' : '<p class="mu text-sm mt-3">Deducted for this submission: ' + deductTxt(x) + '. Balance now: ' + balTxt(x) + '.</p>') + '</div>' +
+    '<div class="mb-6">' + omrSheet(omrRows, x.max) + '</div>' +
     '<h2 class="text-xl font-semibold mb-3">Answer review</h2><div class="space-y-4">';
   t.qs.forEach(function (q, i) {
     var a = x.answers[i], verdict = a < 0 ? 'Skipped' : a === q[3] ? 'Correct (+1)' : 'Wrong (−0.25)';
@@ -646,7 +770,22 @@ function showResult(id) {
 
 // ---------- boot ----------
 (function init() {
+  if (/[?&]admin\b/.test(location.search)) { showAdmin(); return; }
+  if (sb) {
+    sb.auth.onAuthStateChange(function (event, session) {
+      if (event === 'SIGNED_IN' && session && (!sbUser || sbUser.id !== session.user.id)) {
+        applySupabaseSession(session);
+      } else if (event === 'SIGNED_OUT') {
+        sbUser = null; sbProfileSynced = false; user = null; store.set('cee_cur', null); showLogin();
+      }
+    });
+    sb.auth.getSession().then(function (res) {
+      var session = res && res.data && res.data.session;
+      if (session) return applySupabaseSession(session);
+      showLogin();
+    }).catch(function () { showLogin(); });
+    return;
+  }
   var cur = store.get('cee_cur');
-  if (/[?&]admin\b/.test(location.search)) showAdmin();
-  else if (cur && users[cur]) { user = users[cur]; showDash(); } else showLogin();
+  if (isDevMode() && cur && users[cur]) { user = users[cur]; showDash(); } else showLogin();
 })();
