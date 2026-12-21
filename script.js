@@ -48,27 +48,16 @@ function markPay() { if (anim.p) return; anim.p = 1; store.set('cee_anim', anim)
 
 // ---------- data ----------
 var PLANS = [
-  { id: '90', name: '90 Sets', sets: 90, price: 1199 },
-  { id: '180', name: '180 Sets', sets: 180, price: 1899 },
-  { id: '360', name: '360 Sets', sets: 360, price: 3499 }
+  { id: 'pkg1', code: 'pkg1', name: '90 Sets', sets: 90, price: 1199 },
+  { id: 'pkg2', code: 'pkg2', name: '180 Sets', sets: 180, price: 1899 },
+  { id: 'pkg3', code: 'pkg3', name: '360 Sets', sets: 360, price: 3499 }
 ];
-// [subject, question, options, correctIndex, explanation]
+// Client holds prompts/options ONLY; answers & explanations are fetched/scored server-side via RPC.
 var TESTS = [
-  { id: 't1', name: 'Full CEE Mock Test #1', mins: 20, qs: [
-    ['Physics', 'The dimensional formula of angular momentum is', ['ML²T⁻¹', 'MLT⁻¹', 'ML²T⁻²', 'MLT⁻²'], 0, 'L = r × p = m·v·r, so [M][LT⁻¹][L] = ML²T⁻¹.'],
-    ['Physics', 'A ball is thrown straight up at 20 m/s (g = 10 m/s²). Its maximum height is', ['10 m', '20 m', '40 m', '5 m'], 1, 'H = u²/2g = 400/20 = 20 m.'],
-    ['Physics', 'Which mirror is used as a rear-view mirror in vehicles?', ['Plane', 'Concave', 'Convex', 'Cylindrical'], 2, 'A convex mirror gives an erect, diminished image and a wide field of view.'],
-    ['Chemistry', 'The atomic number of sodium is', ['9', '10', '12', '11'], 3, 'Sodium (Na) has 11 protons, so its atomic number is 11.'],
-    ['Chemistry', 'The pH of 0.01 M HCl solution is', ['1', '2', '12', '7'], 1, 'HCl is a strong acid: [H⁺] = 10⁻² M, so pH = 2.'],
-    ['Chemistry', 'The hybridization of carbon in ethene (C₂H₄) is', ['sp', 'sp³', 'sp²', 'sp³d'], 2, 'Each carbon forms three sigma bonds and one pi bond, which means sp² hybridization.'],
-    ['Biology', 'Which organelle is called the powerhouse of the cell?', ['Mitochondria', 'Ribosome', 'Golgi body', 'Lysosome'], 0, 'Mitochondria produce most of the cell’s ATP by aerobic respiration.'],
-    ['Biology', 'Which blood group is the universal donor?', ['AB+', 'O−', 'A+', 'B−'], 1, 'O-negative red cells carry no A, B or Rh antigens, so they are safe for almost everyone.'],
-    ['Biology', 'Which enzyme unwinds the DNA double helix during replication?', ['Ligase', 'Polymerase', 'Helicase', 'Primase'], 2, 'Helicase breaks hydrogen bonds between base pairs and opens the replication fork.'],
-    ['MAT', 'Find the next number: 2, 6, 12, 20, ?', ['28', '30', '32', '26'], 1, 'Differences are 4, 6, 8, so the next is +10: 20 + 10 = 30.'],
-    ['MAT', 'Odd one out: Apple, Mango, Potato, Banana', ['Apple', 'Mango', 'Banana', 'Potato'], 3, 'Potato is a vegetable (tuber); the others are fruits.'],
-    ['MAT', 'If CAT = 24 using A=1, B=2 … then DOG = ?', ['26', '24', '28', '22'], 0, 'D + O + G = 4 + 15 + 7 = 26.']
-  ]}
+  { id: 't1', name: 'Full CEE Mock Test #1', mins: 20, qs: [] }
 ];
+var entitlement = { plan: 'trial', status: 'trial', trial_attempts_used: 0, trial_left: 3, is_paid_active: false, can_take_test: true, expires_at: null };
+var paidRank = { eligible: false, rank: null, total: 0, avg_pct: null };
 
 // ---------- state ----------
 var users = store.get('cee_users') || {};
@@ -79,20 +68,27 @@ var timerId = null;
 // Free attempts are counted per device, so a new name/email cannot restart them.
 function syncAttempts() {
   user.sets = user.sets || 0; user.setsTotal = user.setsTotal || 0;
-  if (!PLANS.some(function (p) { return p.id === user.plan; })) user.plan = null;
-  if (sbProfileSynced) { user.attempts = Math.max(0, user.attempts); return; }
+  if (entitlement && sbUser) {
+    user.plan = entitlement.plan || 'trial';
+    user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
+    return;
+  }
+  if (!PLANS.some(function (p) { return p.id === user.plan; })) user.plan = 'trial';
   var used = store.get('cee_free_used') || 0;
-  // Also count every test already saved in this browser (covers data from older versions).
-  var saved = 0;
-  Object.keys(users).forEach(function (k) { saved += (users[k].history || []).filter(function (e) { return e.source !== 'set' && e.source !== 'sample'; }).length; });
-  if (saved > used) { used = saved; store.set('cee_free_used', used); }
-  user.attempts = Math.max(0, Math.min(user.attempts, 3 - used));
+  user.attempts = Math.max(0, Math.min(3, 3 - used));
 }
 function saveUser() { users[user.email] = user; store.set('cee_users', users); }
-// "planActive" now means the student has paid sets left (sets do not expire).
-function planActive(u) { return (u.sets || 0) > 0; }
-function planLabel(u) { var p = PLANS.filter(function (x) { return x.id === u.plan; })[0]; return p ? p.name + ' pack' : 'Free trial'; }
-function locked(u) { return !planActive(u) && u.attempts <= 0; }
+function isPaidActive() { return !!(entitlement && entitlement.is_paid_active); }
+function planActive(u) { return isPaidActive() || (u && (u.sets || 0) > 0); }
+function planLabel(u) {
+  var id = (entitlement && sbUser) ? entitlement.plan : (u && u.plan);
+  var p = PLANS.filter(function (x) { return x.id === id; })[0];
+  return p ? p.name + ' (' + p.code + ')' : 'Trial';
+}
+function locked(u) {
+  if (entitlement && sbUser) return !entitlement.can_take_test;
+  return !planActive(u) && u.attempts <= 0;
+}
 function fmtDate(ts) { return new Date(ts).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); }
 function fmtDT(ts) { return new Date(ts).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true }); }
 function fmtTime(s) { s = Math.max(0, s); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }
@@ -150,23 +146,73 @@ function applySupabaseSession(session) {
   });
 }
 
+function loadMcqSet(setCode) {
+  if (!sb || !sbUser) return Promise.resolve();
+  return sb.rpc('get_mcq_set', { p_set_code: setCode }).then(function (res) {
+    if (res.error || !Array.isArray(res.data)) return;
+    var t = TESTS.filter(function (x) { return x.id === setCode; })[0];
+    if (!t) return;
+    t.qs = res.data.map(function (q) {
+      return [q.subject, q.prompt, q.options, null, '', q.id];
+    });
+  }).catch(function () {});
+}
+
+function refreshEntitlement(rerender) {
+  if (!sb || !sbUser) return Promise.resolve();
+  return sb.rpc('get_my_entitlement').then(function (res) {
+    if (!res.error && res.data) {
+      entitlement = res.data;
+      sbProfileSynced = true;
+      user.plan = entitlement.plan || 'trial';
+      user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
+      saveUser();
+    }
+    var jobs = [loadMcqSet('t1')];
+    if (isPaidActive()) {
+      jobs.push(sb.rpc('get_my_leaderboard_rank').then(function (r) { if (!r.error && r.data) paidRank = r.data; }).catch(function () {}));
+      jobs.push(sb.from('saved_questions').select('question_id').eq('user_id', sbUser.id).then(function (r) {
+        if (!r.error && Array.isArray(r.data)) user.marks = r.data.map(function (x) { return x.question_id; });
+      }).catch(function () {}));
+      jobs.push(sb.from('test_attempts').select('id,test_id,score,max_score,payload,created_at').eq('user_id', sbUser.id).order('created_at', { ascending: true }).then(function (r) {
+        if (!r.error && Array.isArray(r.data)) {
+          user.history = r.data.map(function (row) {
+            var pl = row.payload || {};
+            return {
+              id: row.id, date: new Date(row.created_at).getTime(), testId: row.test_id,
+              testName: (TESTS.filter(function (x) { return x.id === row.test_id; })[0] || { name: row.test_id }).name,
+              score: Number(row.score), max: Number(row.max_score),
+              right: pl.right || 0, wrong: pl.wrong || 0, skipped: pl.skipped || 0,
+              answers: pl.answers || [], source: pl.source || 'paid', review: pl.review || null
+            };
+          });
+        }
+      }).catch(function () {}));
+    } else {
+      paidRank = { eligible: false, rank: null, total: 0, avg_pct: null };
+    }
+    return Promise.all(jobs);
+  }).then(function () {
+    if (rerender === 'me') window.showProfile();
+    else if (rerender === 'plans') window.showPackages();
+    else if (rerender === 'home') window.showDash();
+  }).catch(function () {});
+}
+
 function syncProfileFromSupabase() {
   if (!sb || !sbUser) return Promise.resolve();
   return sb.from('profiles').select('*').eq('id', sbUser.id).maybeSingle().then(function (res) {
-    if (res.error || !res.data) return;
-    var p = res.data;
-    sbProfileSynced = true;
-    user.name = p.name || user.name;
-    user.phone = p.phone || '';
-    user.district = p.district || '';
-    user.target = p.target || 'Not decided';
-    user.year = p.year || '';
-    user.plan = p.plan || null;
-    user.sets = p.sets_remaining || 0;
-    user.setsTotal = p.sets_total || 0;
-    user.attempts = Math.max(0, 3 - (p.free_attempts_used || 0));
-    if (Array.isArray(p.marks)) user.marks = p.marks;
-    if (p.streak_last) user.streak = { last: p.streak_last, count: p.streak_count || 0 };
+    if (!res.error && res.data) {
+      var p = res.data;
+      sbProfileSynced = true;
+      user.name = p.name || user.name;
+      user.phone = p.phone || '';
+      user.district = p.district || '';
+      user.target = p.target || 'Not decided';
+      user.year = p.year || '';
+      if (p.streak_last) user.streak = { last: p.streak_last, count: p.streak_count || 0 };
+    }
+    return refreshEntitlement();
   }).catch(function () {});
 }
 
@@ -305,8 +351,9 @@ function countUp() {
 var chosenPlan = null;
 function payText() {
   var p = PLANS.filter(function (x) { return x.id === chosenPlan; })[0];
-  return 'Hi Suzal, I paid for ' + (p ? 'the ' + p.name + ' pack (Rs ' + p.price + ')' : 'a set pack') + ' on the CEE Mock Test Portal. Screenshot attached.' +
-    (user ? ' My name is ' + user.name + ' (' + user.email + ').' : '');
+  var pkg = p ? (p.code + ' (' + p.name + ', Rs ' + p.price + ')') : 'package_code: select pack';
+  var mail = (sbUser && sbUser.email) ? sbUser.email : (user ? user.email : '');
+  return 'Hi Suzal, I paid for ' + pkg + ' on CEE Mock Test Portal. Gmail: ' + mail + '. Screenshot attached.';
 }
 function payWhatsApp() {
   var url = 'https://wa.me/' + WA.suzal.num + '?text=' + encodeURIComponent(payText());
@@ -341,7 +388,9 @@ function choosePlan(id) {
 }
 
 function demoUnlock(id) {
+  if (!isDevMode()) { alert('Manual verification required. Send payment screenshot with your Gmail & package code.'); return; }
   var p = PLANS.filter(function (x) { return x.id === id; })[0];
+  if (!p) return;
   user.plan = p.id; user.sets += p.sets; user.setsTotal += p.sets; saveUser(); showDash();
 }
 
@@ -376,6 +425,10 @@ function startTest(id) {
   if (store.get(runKey())) { resumeTest(); return; }
   var t = TESTS.filter(function (x) { return x.id === id; })[0];
   if (!t) return;
+  if (!t.qs.length && sb && sbUser) {
+    loadMcqSet(id).then(function () { if (t.qs.length) startTest(id); });
+    return;
+  }
   var pf = user.prefs || {};
   $app.insertAdjacentHTML('beforeend', '<div class="sheet-bg" id="sheet" role="dialog" aria-modal="true" aria-label="Before you begin"><div class="sheet">' +
     '<div class="text-xl font-bold">' + esc(t.name) + '</div><p class="mu text-sm mb-2">' + t.qs.length + ' questions · ' + t.mins + ' minutes</p>' +
@@ -392,6 +445,10 @@ function beginTest(id) {
   if (locked(user)) { closeSheet(); showDash(); return; }
   var t = TESTS.filter(function (x) { return x.id === id; })[0];
   if (!t) return;
+  if (!t.qs.length && sb && sbUser) {
+    loadMcqSet(id).then(function () { if (t.qs.length) startTest(id); });
+    return;
+  }
   user.prefs = { shuffleOpts: document.getElementById('pfShuffle').checked, elimMode: document.getElementById('pfElim').checked }; saveUser();
   var seed = Date.now() % 9973;
   T = {
@@ -459,42 +516,41 @@ function submitTest(auto) {
     score: r - w * 0.25, max: T.t.qs.length, right: r, wrong: w, skipped: s,
     answers: T.ans.slice(), auto: !!auto, optMap: T.optMap, elim: T.elim, qSec: T.qSec.slice(), prefs: T.prefs
   };
-  var finishLocal = function () {
-    refreshUser(); syncAttempts();
-    if (user.attempts > 0) { user.attempts -= 1; store.set('cee_free_used', (store.get('cee_free_used') || 0) + 1); entry.source = 'free'; }
-    else if (user.sets > 0) { user.sets -= 1; entry.source = 'set'; }
-    else entry.source = 'none';
-    entry.freeLeft = user.attempts; entry.setsLeft = user.sets;
-    user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
-    window.showResult(entry.id);
-  };
-  if (sb && sbUser && sbProfileSynced) {
-    sb.rpc('submit_test_attempt', {
+  if (sb && sbUser) {
+    sb.rpc('submit_and_score_test', {
       p_test_id: entry.testId,
-      p_test_name: entry.testName,
-      p_score: entry.score,
-      p_max: entry.max,
-      p_right: entry.right,
-      p_wrong: entry.wrong,
-      p_skipped: entry.skipped,
       p_answers: entry.answers,
-      p_auto: entry.auto
+      p_payload: { auto: entry.auto, qSec: entry.qSec }
     }).then(function (res) {
       if (res && !res.error && res.data) {
-        entry.source = res.data.source;
-        entry.freeLeft = res.data.free_left;
-        entry.setsLeft = res.data.sets_left;
-        user.attempts = res.data.free_left;
-        user.sets = res.data.sets_left;
+        var d = res.data;
+        entry.id = d.id;
+        entry.score = Number(d.score);
+        entry.max = Number(d.max_score);
+        entry.right = d.right;
+        entry.wrong = d.wrong;
+        entry.skipped = d.skipped;
+        entry.source = d.source;
+        entry.freeLeft = d.trial_left;
+        entry.setsLeft = d.is_paid_active ? 'active' : 0;
+        entry.review = d.review || [];
+        entitlement.is_paid_active = !!d.is_paid_active;
+        entitlement.trial_left = d.trial_left;
+        entitlement.trial_attempts_used = 3 - d.trial_left;
+        entitlement.can_take_test = !!(d.is_paid_active || d.trial_left > 0);
+        user.attempts = d.is_paid_active ? 0 : d.trial_left;
         user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
         window.showResult(entry.id);
       } else {
-        finishLocal();
+        alert((res && res.error && res.error.message) || 'Could not submit test. Check subscription status.');
+        store.set(runKey(), null); T = null; window.showDash();
       }
-    }).catch(finishLocal);
+    }).catch(function () {
+      alert('Network error submitting test. Try again.');
+    });
     return;
   }
-  finishLocal();
+  alert('Please sign in with Google to submit and score tests.');
 }
 
 // ---------- review helpers: time leaks, error tags, mistake drill, sample report ----------
@@ -646,7 +702,11 @@ function askCard() {
     '<p class="mu mt-2">Doubts, question sets, payment or account help. Message our team on WhatsApp.</p></button>';
 }
 var PEERS = [88, 81, 76, 72, 69, 64, 58, 52, 45]; // sample peer average scores (%), concept only
-function rankTxt(st) { if (!st.n) return '–'; var better = PEERS.filter(function (p) { return p > st.avgPct; }).length; return '#' + (better + 1) + ' of ' + (PEERS.length + 1); }
+function rankTxt(st) {
+  if (!isPaidActive()) return 'Paid only';
+  if (!paidRank || !paidRank.eligible || !paidRank.rank) return '–';
+  return '#' + paidRank.rank + ' of ' + paidRank.total;
+}
 function footerLinks() {
   var h = '';
   if (/[?&]dev\b/.test(location.search)) h += '<div class="mt-4 text-center"><button class="ghost text-sm" onclick="resetDemo()">Dev: reset demo (3 attempts, no sets, clear history)</button></div>';
@@ -747,9 +807,18 @@ function weakest() {
 function isMarked(id) { return (user.marks || []).indexOf(id) >= 0; }
 function markBtn(id) { return '<button class="ghost text-xs" onclick="toggleMark(\'' + id + '\',this)">' + (isMarked(id) ? 'Saved' : 'Save question') + '</button>'; }
 function toggleMark(id, btn) {
-  var m = user.marks || [], k = m.indexOf(id);
-  if (k >= 0) m.splice(k, 1); else m.push(id);
-  user.marks = m; saveUser(); btn.textContent = isMarked(id) ? 'Saved' : 'Save question';
+  if (!isPaidActive()) {
+    alert('Cloud bookmarks require an active paid subscription.');
+    return;
+  }
+  var m = user.marks || [], k = m.indexOf(id), adding = k < 0;
+  if (adding) m.push(id); else m.splice(k, 1);
+  user.marks = m; saveUser();
+  if (btn) btn.textContent = isMarked(id) ? 'Saved' : 'Save question';
+  if (sb && sbUser) {
+    if (adding) sb.from('saved_questions').upsert({ user_id: sbUser.id, question_id: id }, { onConflict: 'user_id,question_id' });
+    else sb.from('saved_questions').delete().eq('user_id', sbUser.id).eq('question_id', id);
+  }
 }
 function dailyDone() { return !!(user.streak && user.streak.last === today()); }
 function updateStreak() {
@@ -906,7 +975,8 @@ function profileStats() {
     if (!t) return;
     t.qs.forEach(function (q, i) {
       var o = subj[q[0]] || (subj[q[0]] = { c: 0, n: 0 });
-      o.n++; if (x.answers[i] === q[3]) o.c++;
+      var ok = (x.review && x.review[i]) ? !!x.review[i].is_correct : (q[3] != null && x.answers[i] === q[3]);
+      o.n++; if (ok) o.c++;
     });
   });
   var n = user.history.length;
@@ -920,9 +990,13 @@ function showProfile(saved) {
     '<div class="panel p-5 h-fit"><div class="flex items-start gap-3"><span class="avatar">' + initials(user.name) + '</span>' +
     '<div class="min-w-0 flex-1"><div class="font-semibold text-lg">' + esc(user.name) + '</div><div class="mu text-sm break-all">' + esc(user.email) + '</div></div>' +
     '<button id="editbtn" class="ghost shrink-0" style="min-height:36px;padding:.25rem .75rem;font-size:.85rem" onclick="toggleEdit()">' + (saved ? 'Close' : 'Edit profile') + '</button></div>' +
-    '<div class="mt-5 space-y-2 text-sm"><div class="flex justify-between"><span class="mu">Plan</span><span>' + esc(planLabel(user)) + '</span></div>' +
-    '<div class="flex justify-between"><span class="mu">Sets left</span><span>' + user.sets + (user.setsTotal ? ' of ' + user.setsTotal : '') + '</span></div>' +
-    '<div class="flex justify-between"><span class="mu">Free attempts left</span><span>' + user.attempts + '</span></div></div></div>' +
+    '<div class="mt-5 space-y-2 text-sm">' +
+    '<div class="flex justify-between"><span class="mu">Plan</span><span>' + esc(planLabel(user)) + '</span></div>' +
+    '<div class="flex justify-between"><span class="mu">Status</span><span style="color:' + (isPaidActive() ? 'var(--ok)' : 'var(--ac)') + '">' + esc((entitlement && entitlement.status) || 'trial') + '</span></div>' +
+    (isPaidActive()
+      ? '<div class="flex justify-between"><span class="mu">Expires</span><span>' + (entitlement.expires_at ? fmtDate(entitlement.expires_at) : 'No expiry') + '</span></div>'
+      : '<div class="flex justify-between"><span class="mu">Trial attempts</span><span>' + (entitlement.trial_attempts_used || 0) + ' of 3 used (' + Math.max(0, entitlement.trial_left != null ? entitlement.trial_left : 3) + ' left)</span></div>') +
+    '<button class="ghost w-full mt-3 text-sm" onclick="refreshEntitlement(\'me\')">Refresh status</button></div></div>' +
     '<div class="space-y-5"><div id="pfwrap" class="panel"' + (saved ? '' : ' hidden') + '><form id="pf" class="p-5 space-y-4" novalidate><h2 class="text-lg font-semibold">Edit profile</h2>' +
     '<div class="grid sm:grid-cols-2 gap-4">' +
     '<div><label for="pname" class="text-sm mu">Full name</label><input id="pname" class="inp mt-1" value="' + esc(user.name) + '"></div>' +
@@ -935,7 +1009,7 @@ function showProfile(saved) {
     '<p id="perr" class="text-sm" style="color:var(--bad)" role="alert"></p>' +
     '<div class="flex items-center gap-3"><button class="btn" type="submit">Save changes</button>' + (saved ? '<span class="text-sm" style="color:var(--ok)">Profile saved.</span>' : '') + '</div></form></div>' +
     '<div class="panel p-5"><h2 class="text-lg font-semibold mb-4">Performance</h2><div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">' +
-    stat('Tests taken', st.n) + stat('Best score', st.n ? st.best.toFixed(2) : '–') + stat('Average score', st.n ? st.avg.toFixed(2) : '–') + stat('Accuracy', st.n ? st.acc + '%' : '–', 'Right of answered') + stat('Questions attempted', st.attempted) + stat('Rank', rankTxt(st), 'Among sample peers') + '</div>';
+    stat('Tests taken', st.n) + stat('Best score', st.n ? st.best.toFixed(2) : '–') + stat('Average score', st.n ? st.avg.toFixed(2) : '–') + stat('Accuracy', st.n ? st.acc + '%' : '–', 'Right of answered') + stat('Questions attempted', st.attempted) + stat('Rank', rankTxt(st), isPaidActive() ? 'Paid leaderboard' : 'Active plan required') + '</div>';
   var subs = Object.keys(st.subj);
   if (!subs.length) h += '<p class="mu">Take a test and your subject strengths will show here.</p>';
   else {
@@ -983,16 +1057,20 @@ function showResult(id) {
     (x.setsLeft == null ? '' : '<p class="mu text-sm mt-3">Deducted for this submission: ' + deductTxt(x) + '. Balance now: ' + balTxt(x) + '.</p>') + '</div>' +
     '<h2 class="text-xl font-semibold mb-3">Answer review</h2><div class="space-y-4">';
   t.qs.forEach(function (q, i) {
-    var a = x.answers[i], verdict = a < 0 ? 'Skipped' : a === q[3] ? 'Correct (+1)' : 'Wrong (−0.25)';
-    var vc = a < 0 ? 'var(--mu)' : a === q[3] ? 'var(--ok)' : 'var(--bad)';
+    var rv = (x.review && x.review[i]) || null;
+    var correctIdx = rv ? rv.correct_option : q[3];
+    var expl = rv ? rv.explanation : q[4];
+    var a = rv ? rv.selected_option : x.answers[i];
+    var verdict = a < 0 ? 'Skipped' : a === correctIdx ? 'Correct (+1)' : 'Wrong (−0.25)';
+    var vc = a < 0 ? 'var(--mu)' : a === correctIdx ? 'var(--ok)' : 'var(--bad)';
     h += '<div class="panel p-5"><div class="flex justify-between gap-3 mb-2"><span class="mu text-sm">Q' + (i + 1) + ', ' + q[0] + timeChip(x, i) + '</span><span class="flex items-center gap-3"><span class="text-sm font-semibold" style="color:' + vc + '">' + verdict + '</span>' + markBtn(x.testId + ':' + i) + '</span></div>' +
       '<p class="font-medium mb-3">' + esc(q[1]) + '</p><div class="space-y-2">';
     q[2].forEach(function (o, k) {
-      var cls = k === q[3] ? ' ok' : (k === a ? ' no' : '');
-      var tag = k === q[3] ? ' <span class="text-xs" style="color:var(--ok)">Correct answer</span>' : (k === a ? ' <span class="text-xs" style="color:var(--bad)">Your answer</span>' : '');
+      var cls = k === correctIdx ? ' ok' : (k === a ? ' no' : '');
+      var tag = k === correctIdx ? ' <span class="text-xs" style="color:var(--ok)">Correct answer</span>' : (k === a ? ' <span class="text-xs" style="color:var(--bad)">Your answer</span>' : '');
       h += '<div class="opt' + cls + '"><span class="mu font-semibold">' + 'ABCD'[k] + '</span><span>' + esc(o) + tag + '</span></div>';
     });
-    h += '</div><p class="mt-3 text-sm"><span class="font-semibold" style="color:var(--ac)">Explanation:</span> <span class="mu">' + esc(q[4]) + '</span></p>' + tagChips(x.testId + ':' + i, a >= 0 && a !== q[3]) + '</div>';
+    h += '</div><p class="mt-3 text-sm"><span class="font-semibold" style="color:var(--ac)">Explanation:</span> <span class="mu">' + esc(expl || '') + '</span></p>' + tagChips(x.testId + ':' + i, a >= 0 && a !== correctIdx) + '</div>';
   });
   $app.innerHTML = h + '</div><div class="mt-6">' + leakLine(x) + drillCta() + '</div>';
   window.scrollTo(0, 0);
