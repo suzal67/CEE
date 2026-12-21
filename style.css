@@ -1,0 +1,49 @@
+:root{/* THEME TOKENS: change colours here only */--bg:#0d1220;--panel:#151c2e;--panel2:#1b2439;--line:#263149;--tx:#e7ebf5;--mu:#93a0bd;--ac:#f2a93b;--ok:#4fd1a0;--bad:#ff7a8a;color-scheme:dark}
+html,body{background:var(--bg);color:var(--tx);font-family:Hind,system-ui,sans-serif;min-height:100%}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:20px}
+body{padding-bottom:calc(88px + env(safe-area-inset-bottom))}
+.sec{font-size:1.25rem;font-weight:700;margin:1.6rem 0 .75rem}
+.pill{display:inline-block;border-radius:99px;padding:.15rem .75rem;font-size:.85rem;font-weight:600;background:rgba(79,209,160,.14);color:var(--ok)}
+.pill.lock{background:rgba(255,122,138,.14);color:var(--bad)}
+.nav{position:fixed;left:0;right:0;bottom:0;z-index:30;background:rgba(13,18,32,.94);backdrop-filter:blur(10px);border-top:1px solid var(--line);padding:.35rem 0 calc(.35rem + env(safe-area-inset-bottom))}
+.nav-in{max-width:480px;margin:0 auto;display:flex}
+.nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:.45rem 0;color:var(--mu);font-size:.72rem}
+.nav button.on{color:var(--ac)}
+.nav svg{width:24px;height:24px}
+.mu{color:var(--mu)}
+.btn{background:var(--ac);color:#1a1204;font-weight:600;border-radius:14px;padding:.85rem 1.1rem;transition:filter .15s}
+.btn:hover{filter:brightness(1.08)}
+.btn:disabled{opacity:.4;cursor:not-allowed;filter:none}
+.ghost{background:transparent;color:var(--tx);border:1px solid var(--line);border-radius:10px;padding:.5rem .9rem}
+.ghost:hover{background:var(--panel2)}
+.inp{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:.65rem .8rem;color:var(--tx)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+.pal{width:100%;aspect-ratio:1;border-radius:8px;border:1px solid var(--line);background:var(--bg);font-weight:600;font-size:.9rem}
+.pal.a{background:var(--ok);color:#06241a;border-color:var(--ok)}
+.pal.f{background:#7c5cff;color:#fff;border-color:#7c5cff}
+.pal.c{outline:2px solid var(--ac);outline-offset:1px}
+.opt{display:flex;gap:.7rem;width:100%;text-align:left;border:1px solid var(--line);border-radius:14px;padding:.9rem;background:var(--bg)}
+.opt:hover{background:var(--panel2)}
+.opt.s{border-color:var(--ac);background:rgba(242,169,59,.12)}
+.opt.ok{border-color:var(--ok);background:rgba(79,209,160,.12)}
+.opt.no{border-color:var(--bad);background:rgba(255,122,138,.12)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:.6rem .7rem;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mu);font-weight:500;font-size:.85rem}
+.pay-in{animation:payIn .6s cubic-bezier(.2,.8,.2,1) both,glow 2.2s ease-in-out .6s infinite}
+@keyframes payIn{from{opacity:0;transform:translateY(24px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes glow{0%,100%{box-shadow:0 0 0 0 rgba(242,169,59,.0)}50%{box-shadow:0 0 0 6px rgba(242,169,59,.22),0 0 28px rgba(242,169,59,.25)}}
+.plan-card{animation:payIn .6s cubic-bezier(.2,.8,.2,1) both}
+.plan-card:nth-child(2){animation-delay:.12s}.plan-card:nth-child(3){animation-delay:.24s}
+.shine{position:relative;overflow:hidden}
+.shine::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.55) 50%,transparent 70%);transform:translateX(-120%);animation:shine 2.4s ease-in-out 1s infinite}
+@keyframes shine{to{transform:translateX(120%)}}
+.nudge{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.75rem;padding:.9rem 1.1rem;border-radius:12px;border:1px solid var(--ac);background:rgba(242,169,59,.1);animation:payIn .5s ease both}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--ac);display:inline-block;margin-right:.5rem;animation:ping 1.4s ease-out infinite}
+@keyframes ping{0%{box-shadow:0 0 0 0 rgba(242,169,59,.7)}100%{box-shadow:0 0 0 12px rgba(242,169,59,0)}}
+.avatar{display:inline-grid;place-items:center;border-radius:50%;background:var(--ac);color:#1a1204;font-weight:700;width:72px;height:72px;font-size:1.6rem}
+.avatar.sm{width:26px;height:26px;font-size:.75rem}
+.bar{height:12px;border-radius:99px;background:var(--bg);overflow:hidden}
+.bar>i{display:block;height:100%;border-radius:99px;background:var(--ok);transition:width .8s ease}
+select.inp{appearance:auto}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
