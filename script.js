@@ -375,11 +375,11 @@ function stat(label, val, sub) {
     (sub ? '<div class="mu text-xs mt-1">' + sub + '</div>' : '') + '</div>';
 }
 
-function statusBarHtml() {
+function statusBarHtml(showBalance) {
   if (isPaidActive()) {
     var exp = entitlement.expires_at ? ' · until ' + fmtDate(entitlement.expires_at) : ' · no expiry';
     var balance = Number(entitlement.sets_remaining || 0) + ' of ' + Number(entitlement.sets_total || 0) + ' sets left';
-    return '<span><span class="mu">Plan</span> <b style="color:var(--ok)">Active</b> · ' + esc(planLabel(user)) + ' · ' + balance + '<span class="mu text-xs">' + esc(exp) + '</span></span>';
+    return '<span><span class="mu">Plan</span> <b style="color:var(--ok)">Active</b> · ' + esc(planLabel(user)) + (showBalance ? ' · ' + balance : '') + '<span class="mu text-xs">' + esc(exp) + '</span></span>';
   }
   return '<span><span class="mu">Trial left</span> <b>' + user.attempts + '</b> of 3</span>';
 }
@@ -391,7 +391,7 @@ function showDash() {
     '<h1 class="text-2xl font-bold">' + greeting() + ', ' + esc(user.name.split(' ')[0]) + '</h1>' +
     '<p class="mu mb-5">Your preparation journey continues.</p>' +
     '<div class="grid grid-cols-2 gap-3 mb-3">' + statCard('clip', st.n, 'Tests completed') + statCard('target', st.n ? st.acc + '%' : '–', 'Average accuracy') + '</div>' +
-    '<div class="panel p-4 mb-2 flex items-center justify-between gap-3 text-sm">' + statusBarHtml() + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="showTab(\'plans\')">Packages</button></div>' +
+    '<div class="panel p-4 mb-2 flex items-center justify-between gap-3 text-sm">' + statusBarHtml(false) + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="showTab(\'plans\')">Packages</button></div>' +
     dashExtras() + '<h2 class="sec">Continue your preparation</h2>';
   TESTS.forEach(function (t) { h += testCard(t, lk); });
   h += subjectBars(st) + askCard();
@@ -496,7 +496,7 @@ function showPackages() {
   stopTimer(); T = null; syncAttempts();
   var h = header() + '<h1 class="text-2xl font-bold">Packages</h1>' +
     '<p class="mu mb-4">Buy a set pack for more mock tests. Each submitted test uses 1 set, and sets never expire.</p>' +
-    '<div class="panel p-4 mb-5 flex items-center justify-between gap-3 text-sm">' + statusBarHtml() + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="refreshEntitlement(\'plans\')">Refresh</button></div>' +
+    '<div class="panel p-4 mb-5 flex items-center justify-between gap-3 text-sm">' + statusBarHtml(true) + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="refreshEntitlement(\'plans\')">Refresh</button></div>' +
     '<div class="grid gap-4 mb-6">';
   PLANS.forEach(function (p) {
     var mine = user.plan === p.id, badge = mine ? 'Your current pack' : p.id === '180' ? 'Most popular' : '';
