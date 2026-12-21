@@ -223,7 +223,7 @@ function showLogin() {
     '<div id="gbtn" class="flex justify-center min-h-[44px]"><button id="gloginbtn" class="btn w-full flex items-center justify-center gap-3" style="background:#fff;color:#1f1f1f" onclick="gSetup()">' + gBtnInner() + '</button></div>' +
     '<p id="lerr" class="text-sm" style="color:var(--bad)" role="alert"></p>' +
     (isDevMode() ? '<button class="ghost text-xs w-full" onclick="devLogin()">Dev preview (demo login)</button>' : '') +
-    '</div><p class="text-sm mu"><a class="underline" href="?admin">Admin demo (concept)</a></p></div>';
+    '</div></div>';
 }
 
 function header() {
@@ -456,7 +456,7 @@ function askCard() {
 var PEERS = [88, 81, 76, 72, 69, 64, 58, 52, 45]; // sample peer average scores (%), concept only
 function rankTxt(st) { if (!st.n) return '–'; var better = PEERS.filter(function (p) { return p > st.avgPct; }).length; return '#' + (better + 1) + ' of ' + (PEERS.length + 1); }
 function footerLinks() {
-  var h = '<p class="mt-8 text-sm mu text-center"><a class="underline" href="?admin">Admin demo (concept)</a></p>';
+  var h = '';
   if (/[?&]dev\b/.test(location.search)) h += '<div class="mt-4 text-center"><button class="ghost text-sm" onclick="resetDemo()">Dev: reset demo (3 attempts, no sets, clear history)</button></div>';
   return h;
 }
