@@ -35,19 +35,27 @@ create table if not exists public.subscriptions (
   starts_at timestamptz,
   expires_at timestamptz,
   payment_ref text,
+  sets_remaining integer not null default 0 check (sets_remaining >= 0),
+  sets_total integer not null default 0 check (sets_total >= 0),
   updated_at timestamptz not null default now()
 );
+
+alter table public.subscriptions add column if not exists sets_remaining integer not null default 0;
+alter table public.subscriptions add column if not exists sets_total integer not null default 0;
 
 create table if not exists public.payment_ledger (
   id bigint generated always as identity primary key,
   user_id uuid references auth.users (id) on delete set null,
   claimed_email text not null,
   package_code text not null check (package_code in ('pkg1', 'pkg2', 'pkg3')),
+  sets_granted integer not null default 0 check (sets_granted >= 0),
   amount numeric(10,2) not null check (amount >= 0),
   ref_note text default '',
   status text not null default 'verified' check (status in ('pending', 'verified', 'rejected', 'revoked')),
   created_at timestamptz not null default now()
 );
+
+alter table public.payment_ledger add column if not exists sets_granted integer not null default 0;
 
 create index if not exists payment_ledger_user_id_idx on public.payment_ledger (user_id);
 
@@ -184,6 +192,62 @@ left join public.profiles p on p.id = u.id
 left join public.subscriptions s on s.user_id = u.id
 where s.user_id is null
 on conflict (user_id) do nothing;
+
+-- Initialize finite package balances once for legacy active subscriptions.
+update public.subscriptions s
+set sets_remaining = p.sets_remaining,
+    sets_total = p.sets_total
+from public.profiles p
+where p.id = s.user_id
+  and s.sets_total = 0
+  and p.sets_total > 0;
+
+with legacy_paid as (
+  select s.user_id,
+         case s.plan when 'pkg1' then 90 when 'pkg2' then 180 when 'pkg3' then 360 end as package_sets,
+         count(ta.id) filter (
+           where ta.payload->>'source' = 'paid'
+             and ta.created_at >= coalesce(s.starts_at, '-infinity'::timestamptz)
+         )::integer as paid_attempts
+  from public.subscriptions s
+  join public.profiles p on p.id = s.user_id
+  left join public.test_attempts ta on ta.user_id = s.user_id
+  where s.status = 'active'
+    and (s.expires_at is null or s.expires_at > now())
+    and s.plan in ('pkg1', 'pkg2', 'pkg3')
+    and s.sets_total = 0
+    and p.sets_total = 0
+  group by s.user_id, s.plan
+)
+update public.subscriptions s
+set sets_total = legacy_paid.package_sets,
+    sets_remaining = greatest(0, legacy_paid.package_sets - legacy_paid.paid_attempts)
+from legacy_paid
+where s.user_id = legacy_paid.user_id;
+
+update public.profiles p
+set plan = s.plan,
+    sets_remaining = s.sets_remaining,
+    sets_total = s.sets_total
+from public.subscriptions s
+where p.id = s.user_id
+  and s.sets_total > 0;
+
+-- Surface existing active entitlements in the ledger without inventing a historical amount.
+insert into public.payment_ledger
+  (user_id, claimed_email, package_code, sets_granted, amount, ref_note, status)
+select s.user_id, p.email, s.plan,
+       case s.plan when 'pkg1' then 90 when 'pkg2' then 180 when 'pkg3' then 360 end,
+       0, 'Existing active package; historical payment amount unknown', 'verified'
+from public.subscriptions s
+join public.profiles p on p.id = s.user_id
+where s.status = 'active'
+  and (s.expires_at is null or s.expires_at > now())
+  and s.plan in ('pkg1', 'pkg2', 'pkg3')
+  and not exists (
+    select 1 from public.payment_ledger l
+    where l.user_id = s.user_id and l.package_code = s.plan and l.status = 'verified'
+  );
 
 -- ============================================================
 -- 3. ENTITLEMENT HELPERS (anchored to auth.uid())
@@ -511,8 +575,10 @@ begin
     'status', v_sub.status,
     'trial_attempts_used', v_sub.trial_attempts_used,
     'trial_left', v_trial_left,
+    'sets_remaining', v_sub.sets_remaining,
+    'sets_total', v_sub.sets_total,
     'is_paid_active', v_is_paid,
-    'can_take_test', (v_is_paid or v_trial_left > 0),
+    'can_take_test', (v_is_paid and v_sub.sets_remaining > 0) or v_trial_left > 0,
     'starts_at', v_sub.starts_at,
     'expires_at', v_sub.expires_at,
     'payment_ref', v_sub.payment_ref,
@@ -576,6 +642,8 @@ declare
   v_existing public.test_attempts%rowtype;
   v_client_sub_id text := nullif(trim(coalesce(p_payload->>'client_submission_id', '')), '');
   v_is_paid boolean;
+  v_subscription_active boolean;
+  v_sets_remaining integer;
   v_source text;
   v_trial_left integer;
   v_right integer := 0;
@@ -598,7 +666,9 @@ begin
   on conflict (user_id) do nothing;
 
   select * into v_sub from public.subscriptions where user_id = v_uid for update;
-  v_is_paid := (v_sub.status = 'active' and (v_sub.expires_at is null or v_sub.expires_at > now()));
+  v_subscription_active := (v_sub.status = 'active' and (v_sub.expires_at is null or v_sub.expires_at > now()));
+  v_sets_remaining := coalesce(v_sub.sets_remaining, 0);
+  v_is_paid := v_subscription_active and v_sets_remaining > 0;
   v_trial_left := case when v_sub.status = 'trial' then greatest(0, 3 - v_sub.trial_attempts_used) else 0 end;
 
   if v_client_sub_id is not null then
@@ -616,7 +686,9 @@ begin
         'skipped', coalesce((v_existing.payload->>'skipped')::integer, 0),
         'source', coalesce(v_existing.payload->>'source', case when v_is_paid then 'paid' else 'trial' end),
         'trial_left', v_trial_left,
-        'is_paid_active', v_is_paid,
+        'is_paid_active', v_subscription_active,
+        'sets_remaining', v_sets_remaining,
+        'sets_total', v_sub.sets_total,
         'deduped', true,
         'review', coalesce(v_existing.payload->'review', '[]'::jsonb)
       );
@@ -633,6 +705,15 @@ begin
 
   if v_is_paid then
     v_source := 'paid';
+    update public.subscriptions
+      set sets_remaining = sets_remaining - 1,
+          updated_at = now()
+      where user_id = v_uid
+      returning sets_remaining into v_sets_remaining;
+    update public.profiles
+      set sets_remaining = v_sets_remaining,
+          sets_total = v_sub.sets_total
+      where id = v_uid;
   elsif v_sub.status = 'trial' and v_sub.trial_attempts_used < 3 then
     update public.subscriptions
       set trial_attempts_used = trial_attempts_used + 1,
@@ -644,7 +725,7 @@ begin
       where id = v_uid;
     v_source := 'trial';
   else
-    raise exception 'Trial limit reached or subscription inactive';
+    raise exception 'Package set limit reached or subscription inactive';
   end if;
 
   insert into public.test_attempts (user_id, test_id, score, max_score, payload, client_submission_id)
@@ -736,7 +817,10 @@ begin
     'skipped', v_skipped,
     'source', v_source,
     'trial_left', v_trial_left,
-    'is_paid_active', v_is_paid,
+    'is_paid_active', v_subscription_active,
+    'sets_remaining', v_sets_remaining,
+    'sets_total', v_sub.sets_total,
+    'can_take_test', (v_subscription_active and v_sets_remaining > 0) or v_trial_left > 0,
     'deduped', false,
     'review', v_review
   );
@@ -866,6 +950,7 @@ declare
   v_target_uid uuid;
   v_target_email text;
   v_expires timestamptz;
+  v_sets integer;
 begin
   if current_user <> 'postgres' and coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role' then
     if v_caller is null then
@@ -881,6 +966,7 @@ begin
   if p_package_code not in ('pkg1', 'pkg2', 'pkg3') then
     raise exception 'Invalid package_code: %', p_package_code;
   end if;
+  v_sets := case p_package_code when 'pkg1' then 90 when 'pkg2' then 180 else 360 end;
 
   if p_user_id is not null then
     select id, email into v_target_uid, v_target_email
@@ -896,26 +982,53 @@ begin
     raise exception 'User not found';
   end if;
 
+  if nullif(trim(coalesce(p_payment_ref, '')), '') is not null
+     and exists (
+       select 1 from public.payment_ledger l
+       where l.user_id = v_target_uid
+         and l.ref_note = trim(p_payment_ref)
+         and l.status = 'verified'
+     ) then
+    return jsonb_build_object(
+      'user_id', v_target_uid,
+      'email', v_target_email,
+      'plan', p_package_code,
+      'status', 'active',
+      'already_granted', true
+    );
+  end if;
+
   v_expires := case when p_days is not null and p_days > 0 then now() + make_interval(days => p_days) else null end;
 
-  insert into public.subscriptions (user_id, plan, status, starts_at, expires_at, payment_ref, updated_at)
-  values (v_target_uid, p_package_code, 'active', now(), v_expires, p_payment_ref, now())
+  insert into public.subscriptions
+    (user_id, plan, status, starts_at, expires_at, payment_ref, sets_remaining, sets_total, updated_at)
+  values (v_target_uid, p_package_code, 'active', now(), v_expires, p_payment_ref, v_sets, v_sets, now())
   on conflict (user_id) do update set
     plan = excluded.plan,
     status = 'active',
     starts_at = now(),
     expires_at = excluded.expires_at,
     payment_ref = excluded.payment_ref,
+    sets_remaining = public.subscriptions.sets_remaining + v_sets,
+    sets_total = public.subscriptions.sets_total + v_sets,
     updated_at = now();
 
-  insert into public.payment_ledger (user_id, claimed_email, package_code, amount, ref_note, status)
-  values (v_target_uid, v_target_email, p_package_code, p_amount, p_payment_ref, 'verified');
+  update public.profiles
+  set plan = p_package_code,
+      sets_remaining = sets_remaining + v_sets,
+      sets_total = sets_total + v_sets
+  where id = v_target_uid;
+
+  insert into public.payment_ledger
+    (user_id, claimed_email, package_code, sets_granted, amount, ref_note, status)
+  values (v_target_uid, v_target_email, p_package_code, v_sets, p_amount, p_payment_ref, 'verified');
 
   return jsonb_build_object(
     'user_id', v_target_uid,
     'email', v_target_email,
     'plan', p_package_code,
     'status', 'active',
+    'sets_granted', v_sets,
     'expires_at', v_expires
   );
 end;
