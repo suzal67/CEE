@@ -93,11 +93,13 @@ function fmtTime(s) { s = Math.max(0, s); return String(Math.floor(s / 60)).padS
 function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
 
 // ---------- auth (Supabase + Google OAuth) ----------
-var SUPABASE_URL = 'YOUR_SUPABASE_URL'; // e.g. https://xxxxxxxxxxxx.supabase.co
-var SUPABASE_ANON_KEY = 'YOUR_SUPABASE_ANON_KEY'; // public anon/publishable key from Supabase API settings
+var SUPABASE_URL = 'https://ujileucyzwrpwmjxunkr.supabase.co';
+var SUPABASE_ANON_KEY = 'sb_publishable__-2vqDqMIQtQL0Ks-ugvow_v5Qdyu3o'; // public publishable key; safe in browser, RLS protects data
 var sbConfigured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_URL.indexOf('YOUR_') !== 0 && SUPABASE_ANON_KEY.indexOf('YOUR_') !== 0 && SUPABASE_ANON_KEY.length > 20;
 var sb = (sbConfigured && window.supabase && typeof window.supabase.createClient === 'function')
-  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+    })
   : null;
 var sbUser = null;
 var sbProfileSynced = false;
@@ -139,6 +141,7 @@ function devLogin() {
 
 function applySupabaseSession(session) {
   if (!session || !session.user || !session.user.email) return Promise.resolve(false);
+  if (sbUser && sbUser.id === session.user.id && user) return Promise.resolve(true);
   sbUser = session.user;
   var email = session.user.email.toLowerCase();
   var meta = session.user.user_metadata || {};
@@ -768,9 +771,17 @@ function showResult(id) {
   window.scrollTo(0, 0);
 }
 
+function readAuthError() {
+  var q = new URLSearchParams(location.search);
+  var h = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+  var desc = q.get('error_description') || h.get('error_description') || q.get('error') || h.get('error');
+  return desc ? desc.replace(/\+/g, ' ') : '';
+}
+
 // ---------- boot ----------
 (function init() {
   if (/[?&]admin\b/.test(location.search)) { showAdmin(); return; }
+  var authErr = readAuthError();
   if (sb) {
     sb.auth.onAuthStateChange(function (event, session) {
       if (event === 'SIGNED_IN' && session && (!sbUser || sbUser.id !== session.user.id)) {
@@ -783,7 +794,11 @@ function showResult(id) {
       var session = res && res.data && res.data.session;
       if (session) return applySupabaseSession(session);
       showLogin();
-    }).catch(function () { showLogin(); });
+      if (authErr) { var e = document.getElementById('lerr'); if (e) e.textContent = authErr; }
+    }).catch(function () {
+      showLogin();
+      if (authErr) { var e = document.getElementById('lerr'); if (e) e.textContent = authErr; }
+    });
     return;
   }
   var cur = store.get('cee_cur');

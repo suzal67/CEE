@@ -1,5 +1,5 @@
 -- CEE Mock Test Portal – Supabase Auth & Anti-Spam Schema
--- Run this in: Supabase Dashboard -> SQL Editor -> New Query -> Run
+-- Applied to project: CEE SETUP (ujileucyzwrpwmjxunkr)
 
 -- 1. User profiles (auto-created on every new verified Google sign-in)
 create table if not exists public.profiles (
@@ -22,25 +22,31 @@ create table if not exists public.profiles (
 
 alter table public.profiles enable row level security;
 
--- Students can read only their own profile
-create policy "profiles_select_own" on public.profiles
-  for select using (auth.uid() = id);
-
--- Students can update only safe profile fields (NOT attempts, sets, or plan)
-create policy "profiles_update_safe" on public.profiles
-  for update using (auth.uid() = id)
-  with check (auth.uid() = id);
-
-revoke update on public.profiles from authenticated;
+revoke all on public.profiles from anon;
+revoke insert, delete, truncate, update on public.profiles from authenticated;
+grant select on public.profiles to authenticated;
 grant update (name, phone, district, target, year, marks, streak_last, streak_count)
   on public.profiles to authenticated;
+
+drop policy if exists "profiles_select_own" on public.profiles;
+create policy "profiles_select_own" on public.profiles
+  for select
+  to authenticated
+  using ((select auth.uid()) = id);
+
+drop policy if exists "profiles_update_safe" on public.profiles;
+create policy "profiles_update_safe" on public.profiles
+  for update
+  to authenticated
+  using ((select auth.uid()) = id)
+  with check ((select auth.uid()) = id);
 
 -- Auto-create profile row when a student signs in with Google
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 begin
   insert into public.profiles (id, email, name)
@@ -53,6 +59,8 @@ begin
   return new;
 end;
 $$;
+
+revoke execute on function public.handle_new_user() from public, anon, authenticated;
 
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
@@ -78,10 +86,19 @@ create table if not exists public.attempts (
   created_at timestamptz not null default now()
 );
 
+create index if not exists attempts_user_id_idx on public.attempts (user_id);
+
 alter table public.attempts enable row level security;
 
+revoke all on public.attempts from anon;
+revoke insert, update, delete, truncate on public.attempts from authenticated;
+grant select on public.attempts to authenticated;
+
+drop policy if exists "attempts_select_own" on public.attempts;
 create policy "attempts_select_own" on public.attempts
-  for select using (auth.uid() = user_id);
+  for select
+  to authenticated
+  using ((select auth.uid()) = user_id);
 
 -- 3. Server-side atomic test submission (prevents localStorage / DevTools spoofing)
 create or replace function public.submit_test_attempt(
@@ -98,10 +115,10 @@ create or replace function public.submit_test_attempt(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := (select auth.uid());
   v_prof public.profiles%rowtype;
   v_source text;
   v_free_left integer;
@@ -154,4 +171,5 @@ begin
 end;
 $$;
 
-grant execute on function public.submit_test_attempt to authenticated;
+revoke execute on function public.submit_test_attempt(text, text, numeric, integer, integer, integer, integer, integer[], boolean) from public, anon;
+grant execute on function public.submit_test_attempt(text, text, numeric, integer, integer, integer, integer, integer[], boolean) to authenticated;
