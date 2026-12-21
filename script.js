@@ -85,7 +85,7 @@ function planActive(u) { return isPaidActive() || (u && (u.sets || 0) > 0); }
 function planLabel(u) {
   var id = (entitlement && sbUser) ? entitlement.plan : (u && u.plan);
   var p = PLANS.filter(function (x) { return x.id === id; })[0];
-  return p ? p.name + ' (' + p.code + ')' : 'Trial';
+  return p ? p.name : 'Trial';
 }
 function locked(u) {
   if (entitlement && sbUser) return !entitlement.can_take_test;
@@ -378,7 +378,8 @@ function stat(label, val, sub) {
 function statusBarHtml() {
   if (isPaidActive()) {
     var exp = entitlement.expires_at ? ' · until ' + fmtDate(entitlement.expires_at) : ' · no expiry';
-    return '<span><span class="mu">Plan</span> <b style="color:var(--ok)">Active</b> · ' + esc(planLabel(user)) + '<span class="mu text-xs">' + esc(exp) + '</span></span>';
+    var balance = Number(entitlement.sets_remaining || 0) + ' of ' + Number(entitlement.sets_total || 0) + ' sets left';
+    return '<span><span class="mu">Plan</span> <b style="color:var(--ok)">Active</b> · ' + esc(planLabel(user)) + ' · ' + balance + '<span class="mu text-xs">' + esc(exp) + '</span></span>';
   }
   return '<span><span class="mu">Trial left</span> <b>' + user.attempts + '</b> of 3</span>';
 }
@@ -480,7 +481,7 @@ function countUp() {
 var chosenPlan = null;
 function payText() {
   var p = PLANS.filter(function (x) { return x.id === chosenPlan; })[0];
-  var pkg = p ? (p.code + ' (' + p.name + ', Rs ' + p.price + ')') : 'package_code: select pack';
+  var pkg = p ? (p.name + ', Rs ' + p.price) : 'the selected package';
   var mail = (sbUser && sbUser.email) ? sbUser.email : (user ? user.email : '');
   return 'Hi Suzal, I paid for ' + pkg + ' on CEE Mock Test Portal. Gmail: ' + mail + '. Screenshot attached.';
 }
