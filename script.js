@@ -256,6 +256,14 @@ function stat(label, val, sub) {
     (sub ? '<div class="mu text-xs mt-1">' + sub + '</div>' : '') + '</div>';
 }
 
+function statusBarHtml() {
+  if (isPaidActive()) {
+    var exp = entitlement.expires_at ? ' · until ' + fmtDate(entitlement.expires_at) : ' · no expiry';
+    return '<span><span class="mu">Plan</span> <b style="color:var(--ok)">Active</b> · ' + esc(planLabel(user)) + '<span class="mu text-xs">' + esc(exp) + '</span></span>';
+  }
+  return '<span><span class="mu">Trial left</span> <b>' + user.attempts + '</b> of 3</span>';
+}
+
 function showDash() {
   stopTimer(); T = null; syncAttempts();
   var act = planActive(user), lk = locked(user), st = profileStats();
@@ -263,7 +271,7 @@ function showDash() {
     '<h1 class="text-2xl font-bold">' + greeting() + ', ' + esc(user.name.split(' ')[0]) + '</h1>' +
     '<p class="mu mb-5">Your preparation journey continues.</p>' +
     '<div class="grid grid-cols-2 gap-3 mb-3">' + statCard('clip', st.n, 'Tests completed') + statCard('target', st.n ? st.acc + '%' : '–', 'Average accuracy') + '</div>' +
-    '<div class="panel p-4 mb-2 flex items-center justify-between gap-3 text-sm"><span><span class="mu">Free attempts</span> <b>' + user.attempts + '</b> &nbsp; <span class="mu">Sets</span> <b>' + user.sets + '</b></span><button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="showTab(\'plans\')">Packages</button></div>' +
+    '<div class="panel p-4 mb-2 flex items-center justify-between gap-3 text-sm">' + statusBarHtml() + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="showTab(\'plans\')">Packages</button></div>' +
     dashExtras() + '<h2 class="sec">Continue your preparation</h2>';
   TESTS.forEach(function (t) { h += testCard(t, lk); });
   h += subjectBars(st) + askCard();
@@ -312,7 +320,7 @@ function payHow() {
     '<div><h3 class="text-lg font-semibold mb-4">How to pay with eSewa</h3><ol class="tl">' +
     steps.map(function (s, i) { return '<li style="--i:' + i + '">' + s + '</li>'; }).join('') + '</ol>' +
     '<button class="cbtn btn w-full mt-2 flex items-center justify-center gap-2" style="background:var(--ok);color:#06241a;animation-delay:1.5s" onclick="payWhatsApp()">' + ic('chat', 20) + 'WhatsApp +977 ' + WA.suzal.num.slice(3) + '</button>' +
-    '<a class="cbtn ghost block w-full mt-3 text-center text-sm break-all" style="animation-delay:1.65s" href="' + payMail() + '">Or email ' + WA.suzal.email + '</a>' +
+    '<a id="paymailbtn" class="cbtn ghost block w-full mt-3 text-center text-sm break-all" style="animation-delay:1.65s" href="' + payMail() + '">Or email ' + WA.suzal.email + '</a>' +
     '<p class="cbtn mu text-xs mt-3 text-center" style="animation-delay:1.8s">Contact Suzal Adhikari for payment help.</p></div></div>';
 }
 // Highlights the picked pack and writes its price into step 2.
@@ -324,6 +332,8 @@ function selPlan(id) {
   });
   var a = document.getElementById('payamt');
   if (a && p) { a.innerHTML = '<span class="amt">Rs ' + p.price.toLocaleString('en-US') + '</span> for the ' + p.name + ' pack'; a.classList.remove('flash'); void a.offsetWidth; a.classList.add('flash'); }
+  var ml = document.getElementById('paymailbtn');
+  if (ml) ml.href = payMail();
 }
 // Fade-in when a block scrolls into view, and a count-up on prices.
 var revIO = null;
@@ -366,7 +376,7 @@ function showPackages() {
   stopTimer(); T = null; syncAttempts();
   var h = header() + '<h1 class="text-2xl font-bold">Packages</h1>' +
     '<p class="mu mb-4">Buy a set pack for more mock tests. Each submitted test uses 1 set, and sets never expire.</p>' +
-    '<div class="panel p-4 mb-5 flex items-center justify-between gap-3 text-sm"><span><span class="mu">Sets left</span> <b>' + user.sets + '</b> &nbsp; <span class="mu">Free attempts</span> <b>' + user.attempts + '</b></span><span class="mu text-xs">' + esc(planLabel(user)) + '</span></div>' +
+    '<div class="panel p-4 mb-5 flex items-center justify-between gap-3 text-sm">' + statusBarHtml() + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="refreshEntitlement(\'plans\')">Refresh</button></div>' +
     '<div class="grid gap-4 mb-6">';
   PLANS.forEach(function (p) {
     var mine = user.plan === p.id, badge = mine ? 'Your current pack' : p.id === '180' ? 'Most popular' : '';
@@ -414,8 +424,8 @@ function showAllHistory() {
   var b = document.getElementById('hmore'); if (b) b.remove();
 }
 
-function deductTxt(x) { return x.source === 'sample' ? 'Sample' : x.source === 'set' ? '1 set' : x.source === 'free' ? '1 free attempt' : 'None'; }
-function balTxt(x) { return x.setsLeft == null ? '-' : x.freeLeft + ' free, ' + x.setsLeft + ' sets'; }
+function deductTxt(x) { return x.source === 'paid' ? 'Active plan' : x.source === 'trial' ? '1 trial attempt' : x.source === 'sample' ? 'Sample' : x.source === 'set' ? '1 set' : x.source === 'free' ? '1 free attempt' : 'None'; }
+function balTxt(x) { return x.source === 'paid' ? 'Active' : x.setsLeft == null ? '-' : x.freeLeft + ' free, ' + x.setsLeft + ' sets'; }
 
 // ---------- test ----------
 // Entry point from "Start Mock Test": shows the pre-test sheet. beginTest() starts the clock.
@@ -680,13 +690,13 @@ function showWhatsApp() {
 function greeting() { var h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'; }
 function statCard(icon, val, label) { return '<div class="panel p-4"><div class="mu mb-2">' + ic(icon, 26) + '</div><div class="text-4xl font-bold">' + val + '</div><div class="mu text-sm mt-3">' + label + '</div></div>'; }
 function testCard(t, lk) {
-  var cost = user.attempts > 0 ? 'free attempt' : 'set';
+  var cost = isPaidActive() ? 'Included in your active plan' : 'Uses 1 trial attempt when submitted';
   return '<div class="panel p-5 mb-3"><div class="text-xl font-bold">' + t.name + '</div>' +
     '<div class="mu text-sm mt-2">Timed examination · Negative marking · Performance report</div>' +
     '<div class="mu text-sm">' + t.qs.length + ' questions · ' + t.mins + ' minutes</div>' +
     '<div class="my-3"><span class="pill' + (lk ? ' lock">Locked' : '">Available') + '</span></div>' +
     (lk ? '<button class="btn w-full" disabled>Choose a pack to unlock</button>'
-        : '<button class="btn w-full" onclick="startTest(\'' + t.id + '\')">Start Mock Test →</button><div class="mu text-xs mt-2 text-center">Uses 1 ' + cost + ' when submitted</div>') + '</div>';
+        : '<button class="btn w-full" onclick="startTest(\'' + t.id + '\')">Start Mock Test →</button><div class="mu text-xs mt-2 text-center">' + cost + '</div>') + '</div>';
 }
 function subjectBars(st) {
   var h = '<h2 class="sec">Your subject performance</h2><div class="space-y-4">';
@@ -937,21 +947,65 @@ function sendPay(e) {
   store.set('cee_pay', reqs); showDash();
 }
 function showAdmin() {
-  users = store.get('cee_users') || {};
-  var reqs = (store.get('cee_pay') || []).slice().reverse();
-  var h = '<div class="flex flex-wrap items-center justify-between gap-3 mb-4"><h1 class="text-2xl font-bold">Admin: payment requests</h1><a class="ghost text-sm" href="' + location.pathname + '">Back to portal</a></div>' +
-    '<p class="mu text-sm mb-4">Concept only. A real version needs an admin login and a server. Requests here come from students on this browser.</p>';
-  if (!reqs.length) h += '<div class="panel p-5 mu">No payment requests yet. A student sends one from the paywall using "Already paid?".</div>';
-  else {
-    h += '<div class="panel overflow-x-auto"><table><thead><tr><th>Date</th><th>Student</th><th>Plan</th><th>Transaction note</th><th>Status</th><th></th></tr></thead><tbody>';
-    reqs.forEach(function (r) {
-      h += '<tr><td>' + fmtDT(r.date) + '</td><td>' + esc(r.name) + '<div class="mu text-xs">' + esc(r.email) + '</div></td><td>' + r.plan + ' sets</td><td>' + esc(r.note) + '</td><td>' + r.status + '</td><td>' +
-        (r.status === 'pending' ? '<button class="btn" onclick="decidePay(' + r.id + ',true)">Approve</button> <button class="ghost" onclick="decidePay(' + r.id + ',false)">Reject</button>' : '') + '</td></tr>';
-    });
-    h += '</tbody></table></div>';
+  var h = '<div class="flex flex-wrap items-center justify-between gap-3 mb-4"><h1 class="text-2xl font-bold">Admin: unlock subscription</h1><a class="ghost text-sm" href="' + location.pathname + '">Back to portal</a></div>';
+  if (!sb) {
+    $app.innerHTML = h + '<div class="panel p-5 mu">Supabase is not configured.</div>';
+    return;
   }
-  h += adminQA();
-  $app.innerHTML = '<div>' + h + '</div>';
+  $app.innerHTML = h + '<div class="panel p-5 mu">Checking admin session…</div>';
+  sb.auth.getSession().then(function (r) {
+    var session = r && r.data && r.data.session;
+    if (!session) {
+      $app.innerHTML = h + '<div class="panel p-5 space-y-3"><p class="mu text-sm">Sign in with your admin Google account first.</p><button id="gbtn" class="btn w-full" onclick="googleSignIn()">Continue with Google</button><p id="lerr" class="text-sm" style="color:var(--bad)"></p></div>';
+      return;
+    }
+    var opts = PLANS.map(function (p) { return '<option value="' + p.code + '" data-price="' + p.price + '">' + p.code + ' — ' + p.name + ' (Rs ' + p.price + ')</option>'; }).join('');
+    $app.innerHTML = h +
+      '<form id="admf" class="panel p-5 space-y-3" novalidate>' +
+      '<div class="text-xs mu">Signed in as ' + esc(session.user.email) + ' (requires <code>profiles.is_admin = true</code>)</div>' +
+      '<div><label class="text-sm mu" for="admmail">Student Gmail</label><input id="admmail" class="inp mt-1" type="email" placeholder="student@gmail.com"></div>' +
+      '<div><label class="text-sm mu" for="admpkg">Package</label><select id="admpkg" class="inp mt-1">' + opts + '</select></div>' +
+      '<div class="grid grid-cols-2 gap-3">' +
+      '<div><label class="text-sm mu" for="admamt">Amount (Rs)</label><input id="admamt" class="inp mt-1" type="number" value="' + PLANS[0].price + '"></div>' +
+      '<div><label class="text-sm mu" for="admdays">Days (0 = no expiry)</label><input id="admdays" class="inp mt-1" type="number" value="90"></div></div>' +
+      '<div><label class="text-sm mu" for="admref">eSewa reference / note</label><input id="admref" class="inp mt-1" placeholder="TXN-12345"></div>' +
+      '<p id="admmsg" class="text-sm" role="alert"></p>' +
+      '<button id="admbtn" class="btn w-full" type="submit">Unlock subscription</button></form>';
+    document.getElementById('admpkg').addEventListener('change', function () {
+      var sel = this.options[this.selectedIndex];
+      document.getElementById('admamt').value = sel.getAttribute('data-price') || 0;
+    });
+    document.getElementById('admf').addEventListener('submit', adminUnlockSubmit);
+  });
+}
+function adminUnlockSubmit(e) {
+  e.preventDefault();
+  var email = document.getElementById('admmail').value.trim().toLowerCase();
+  var pkg = document.getElementById('admpkg').value;
+  var amt = Number(document.getElementById('admamt').value || 0);
+  var days = Number(document.getElementById('admdays').value || 0);
+  var ref = document.getElementById('admref').value.trim();
+  var msg = document.getElementById('admmsg'), btn = document.getElementById('admbtn');
+  if (!email || email.indexOf('@') < 1) { msg.style.color = 'var(--bad)'; msg.textContent = 'Enter a valid student Gmail.'; return; }
+  msg.textContent = ''; btn.disabled = true; btn.textContent = 'Unlocking…';
+  sb.rpc('admin_unlock_subscription', {
+    p_email: email,
+    p_package_code: pkg,
+    p_amount: amt,
+    p_payment_ref: ref,
+    p_days: days > 0 ? days : null
+  }).then(function (res) {
+    btn.disabled = false; btn.textContent = 'Unlock subscription';
+    if (res.error) { msg.style.color = 'var(--bad)'; msg.textContent = res.error.message || 'Unlock failed.'; return; }
+    var d = res.data || {};
+    msg.style.color = 'var(--ok)';
+    msg.textContent = 'Unlocked ' + (d.email || email) + ' → ' + (d.plan || pkg) + ' (active' + (d.expires_at ? ', until ' + fmtDate(d.expires_at) : ', no expiry') + ').';
+    document.getElementById('admmail').value = '';
+    document.getElementById('admref').value = '';
+  }).catch(function () {
+    btn.disabled = false; btn.textContent = 'Unlock subscription';
+    msg.style.color = 'var(--bad)'; msg.textContent = 'Network error. Try again.';
+  });
 }
 function decidePay(id, ok) {
   var reqs = store.get('cee_pay') || [], r = reqs.filter(function (x) { return x.id === id; })[0];
