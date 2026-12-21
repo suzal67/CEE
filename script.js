@@ -70,6 +70,8 @@ function syncAttempts() {
   user.sets = user.sets || 0; user.setsTotal = user.setsTotal || 0;
   if (entitlement && sbUser) {
     user.plan = entitlement.plan || 'trial';
+    user.sets = Number(entitlement.sets_remaining || 0);
+    user.setsTotal = Number(entitlement.sets_total || 0);
     user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
     return;
   }
@@ -541,8 +543,8 @@ function showAllHistory() {
   var b = document.getElementById('hmore'); if (b) b.remove();
 }
 
-function deductTxt(x) { return x.source === 'paid' ? 'Active plan' : x.source === 'trial' ? '1 trial attempt' : x.source === 'sample' ? 'Sample' : x.source === 'set' ? '1 set' : x.source === 'free' ? '1 free attempt' : 'None'; }
-function balTxt(x) { return x.source === 'paid' ? 'Active' : x.setsLeft == null ? '-' : x.freeLeft + ' free, ' + x.setsLeft + ' sets'; }
+function deductTxt(x) { return x.source === 'paid' ? '1 package set' : x.source === 'trial' ? '1 trial attempt' : x.source === 'sample' ? 'Sample' : x.source === 'set' ? '1 set' : x.source === 'free' ? '1 free attempt' : 'None'; }
+function balTxt(x) { return x.source === 'paid' ? x.setsLeft + ' sets' : x.setsLeft == null ? '-' : x.freeLeft + ' free, ' + x.setsLeft + ' sets'; }
 
 // ---------- test ----------
 // Entry point from "Start Mock Test": shows the pre-test sheet. beginTest() starts the clock.
@@ -665,12 +667,16 @@ function submitTest(auto) {
         entry.skipped = d.skipped;
         entry.source = d.source;
         entry.freeLeft = d.trial_left;
-        entry.setsLeft = d.is_paid_active ? 'active' : 0;
+        entry.setsLeft = Number(d.sets_remaining || 0);
         entry.review = d.review || [];
         entitlement.is_paid_active = !!d.is_paid_active;
+        entitlement.sets_remaining = Number(d.sets_remaining || 0);
+        entitlement.sets_total = Number(d.sets_total || 0);
         entitlement.trial_left = d.trial_left;
         entitlement.trial_attempts_used = 3 - d.trial_left;
-        entitlement.can_take_test = !!(d.is_paid_active || d.trial_left > 0);
+        user.sets = entitlement.sets_remaining;
+        user.setsTotal = entitlement.sets_total;
+        entitlement.can_take_test = !!((d.is_paid_active && d.sets_remaining > 0) || d.trial_left > 0);
         user.attempts = d.is_paid_active ? 0 : d.trial_left;
         user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
         window.showResult(entry.id);
@@ -815,7 +821,9 @@ function showWhatsApp() {
 function greeting() { var h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'; }
 function statCard(icon, val, label) { return '<div class="panel p-4"><div class="mu mb-2">' + ic(icon, 26) + '</div><div class="text-4xl font-bold">' + val + '</div><div class="mu text-sm mt-3">' + label + '</div></div>'; }
 function testCard(t, lk) {
-  var cost = isPaidActive() ? 'Included in your active plan' : 'Uses 1 trial attempt when submitted';
+  var cost = isPaidActive()
+    ? (Number(entitlement.sets_remaining || 0) > 0 ? 'Uses 1 package set when submitted' : 'Package sets used; renew to continue')
+    : 'Uses 1 trial attempt when submitted';
   return '<div class="panel p-5 mb-3"><div class="text-xl font-bold">' + t.name + '</div>' +
     '<div class="mu text-sm mt-2">Timed examination · Negative marking · Performance report</div>' +
     '<div class="mu text-sm">' + t.qs.length + ' questions · ' + t.mins + ' minutes</div>' +
@@ -1195,7 +1203,9 @@ function adminUnlockSubmit(e) {
     }
     var d = res.data || {};
     msg.style.color = 'var(--ok)';
-    msg.textContent = 'Unlocked ' + (d.email || email) + ' → ' + (d.plan || pkg) + ' (active' + (d.expires_at ? ', until ' + fmtDate(d.expires_at) : ', no expiry') + ').';
+    msg.textContent = d.already_granted
+      ? 'This payment reference was already recorded; no additional sets were added.'
+      : 'Unlocked ' + (d.email || email) + ' → ' + (d.plan || pkg) + ' (+' + (d.sets_granted || 0) + ' sets; active' + (d.expires_at ? ', until ' + fmtDate(d.expires_at) : ', no expiry') + ').';
     document.getElementById('admmail').value = '';
     document.getElementById('admref').value = '';
   }).catch(function (error) {
@@ -1245,7 +1255,7 @@ function showProfile(saved) {
     '<div class="flex justify-between"><span class="mu">Plan</span><span>' + esc(planLabel(user)) + '</span></div>' +
     '<div class="flex justify-between"><span class="mu">Status</span><span style="color:' + (isPaidActive() ? 'var(--ok)' : 'var(--ac)') + '">' + esc((entitlement && entitlement.status) || 'trial') + '</span></div>' +
     (isPaidActive()
-      ? '<div class="flex justify-between"><span class="mu">Expires</span><span>' + (entitlement.expires_at ? fmtDate(entitlement.expires_at) : 'No expiry') + '</span></div>'
+      ? '<div class="flex justify-between"><span class="mu">Sets remaining</span><span>' + Number(entitlement.sets_remaining || 0) + ' of ' + Number(entitlement.sets_total || 0) + '</span></div><div class="flex justify-between"><span class="mu">Expires</span><span>' + (entitlement.expires_at ? fmtDate(entitlement.expires_at) : 'No expiry') + '</span></div>'
       : '<div class="flex justify-between"><span class="mu">Trial attempts</span><span>' + (entitlement.trial_attempts_used || 0) + ' of 3 used (' + Math.max(0, entitlement.trial_left != null ? entitlement.trial_left : 3) + ' left)</span></div>') +
     '<button class="ghost w-full mt-3 text-sm" onclick="refreshEntitlement(\'me\')">Refresh status</button></div></div>' +
     '<div class="space-y-5"><div id="pfwrap" class="panel"' + (saved ? '' : ' hidden') + '><form id="pf" class="p-5 space-y-4" novalidate><h2 class="text-lg font-semibold">Edit profile</h2>' +
