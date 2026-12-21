@@ -58,20 +58,27 @@ create table if not exists public.test_attempts (
   score numeric(6,2) not null,
   max_score numeric(6,2) not null,
   payload jsonb not null default '{}'::jsonb,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  client_submission_id text
 );
 
+alter table public.test_attempts add column if not exists client_submission_id text;
+create unique index if not exists test_attempts_user_client_sub_uidx
+  on public.test_attempts (user_id, client_submission_id)
+  where client_submission_id is not null;
 create index if not exists test_attempts_user_id_idx on public.test_attempts (user_id);
 
 create table if not exists public.question_attempts (
   id bigint generated always as identity primary key,
   user_id uuid not null references auth.users (id) on delete cascade,
+  attempt_id bigint references public.test_attempts (id) on delete cascade,
   question_id text not null,
   selected_option integer,
   is_correct boolean not null,
   created_at timestamptz not null default now()
 );
 
+alter table public.question_attempts add column if not exists attempt_id bigint references public.test_attempts (id) on delete cascade;
 create index if not exists question_attempts_user_id_idx on public.question_attempts (user_id);
 
 create table if not exists public.saved_questions (
@@ -102,6 +109,28 @@ create table if not exists public.mcq_answers (
   explanation text not null default ''
 );
 
+create table if not exists public.user_tracked_items (
+  id bigint generated always as identity primary key,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  client_event_id text not null,
+  form_id text not null,
+  source_type text not null check (source_type in ('test_attempt','practice','form_submission','error_tag','bookmark','streak','item','function_output')),
+  status text not null check (status in ('draft','pending','completed','answered','saved','verified','archived','deleted')),
+  metric_value numeric(12,2) not null default 0 check (
+    (source_type = 'test_attempt' and metric_value between 0 and 500) or
+    (source_type = 'practice' and metric_value between 0 and 20) or
+    (source_type in ('bookmark','error_tag','streak') and metric_value between 0 and 1) or
+    (source_type in ('form_submission','item','function_output') and metric_value between 0 and 10)
+  ),
+  payload jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (user_id, client_event_id)
+);
+
+create index if not exists user_tracked_items_user_id_idx on public.user_tracked_items (user_id);
+create index if not exists user_tracked_items_user_source_idx on public.user_tracked_items (user_id, source_type, status);
+
 -- ============================================================
 -- 2. AUTH TRIGGER (creates profile + trial subscription)
 -- ============================================================
@@ -110,14 +139,15 @@ create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
 security definer
-set search_path = ''
+set search_path = public
 as $$
 begin
-  insert into public.profiles (id, email, name)
+  insert into public.profiles (id, email, name, plan)
   values (
     new.id,
-    lower(new.email),
-    coalesce(new.raw_user_meta_data->>'full_name', new.raw_user_meta_data->>'name', split_part(new.email, '@', 1))
+    coalesce(lower(new.email), new.id::text || '@unknown.local'),
+    coalesce(new.raw_user_meta_data->>'full_name', new.raw_user_meta_data->>'name', split_part(coalesce(new.email, 'student'), '@', 1)),
+    'trial'
   )
   on conflict (id) do nothing;
 
@@ -136,10 +166,23 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- Backfill missing subscriptions for existing users
+-- Backfill missing profiles first, then missing trial entitlements.
+insert into public.profiles (id, email, name, plan)
+select u.id,
+       coalesce(lower(u.email), u.id::text || '@unknown.local'),
+       coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name', split_part(coalesce(u.email, 'student'), '@', 1)),
+       'trial'
+from auth.users u
+left join public.profiles p on p.id = u.id
+where p.id is null
+on conflict do nothing;
+
 insert into public.subscriptions (user_id, plan, status, trial_attempts_used)
-select p.id, 'trial', 'trial', coalesce(p.free_attempts_used, 0)
-from public.profiles p
+select u.id, 'trial', 'trial', least(3, greatest(0, coalesce(p.free_attempts_used, 0)))
+from auth.users u
+left join public.profiles p on p.id = u.id
+left join public.subscriptions s on s.user_id = u.id
+where s.user_id is null
 on conflict (user_id) do nothing;
 
 -- ============================================================
@@ -193,7 +236,8 @@ alter table public.profiles enable row level security;
 revoke all on public.profiles from anon;
 revoke insert, delete, truncate, update on public.profiles from authenticated;
 grant select on public.profiles to authenticated;
-grant insert (id, email, name) on public.profiles to authenticated;
+grant insert (id, email, name, phone, district, target, year, streak_last, streak_count)
+  on public.profiles to authenticated;
 grant update (name, phone, district, target, year, marks, streak_last, streak_count)
   on public.profiles to authenticated;
 
@@ -223,6 +267,37 @@ drop policy if exists "subscriptions_select_own" on public.subscriptions;
 create policy "subscriptions_select_own" on public.subscriptions
   for select to authenticated
   using ((select auth.uid()) = user_id);
+
+-- user_tracked_items: each user's paid tracking data is isolated by auth.uid().
+alter table public.user_tracked_items enable row level security;
+revoke all on public.user_tracked_items from anon;
+revoke delete, truncate on public.user_tracked_items from authenticated;
+grant select, insert, update on public.user_tracked_items to authenticated;
+grant usage, select on sequence public.user_tracked_items_id_seq to authenticated;
+
+drop policy if exists "user_tracked_items_select_own" on public.user_tracked_items;
+create policy "user_tracked_items_select_own" on public.user_tracked_items
+  for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+drop policy if exists "user_tracked_items_insert_paid" on public.user_tracked_items;
+create policy "user_tracked_items_insert_paid" on public.user_tracked_items
+  for insert to authenticated
+  with check (
+    (select auth.uid()) = user_id
+    and public.has_active_subscription((select auth.uid()))
+  );
+
+drop policy if exists "user_tracked_items_update_paid" on public.user_tracked_items;
+create policy "user_tracked_items_update_paid" on public.user_tracked_items
+  for update to authenticated
+  using ((select auth.uid()) = user_id)
+  with check (
+    (select auth.uid()) = user_id
+    and public.has_active_subscription((select auth.uid()))
+  );
+
+drop policy if exists "user_tracked_items_delete_own" on public.user_tracked_items;
 
 -- payment_ledger: NO client INSERT/UPDATE/DELETE
 alter table public.payment_ledger enable row level security;
@@ -498,6 +573,8 @@ as $$
 declare
   v_uid uuid := (select auth.uid());
   v_sub public.subscriptions%rowtype;
+  v_existing public.test_attempts%rowtype;
+  v_client_sub_id text := nullif(trim(coalesce(p_payload->>'client_submission_id', '')), '');
   v_is_paid boolean;
   v_source text;
   v_trial_left integer;
@@ -522,10 +599,40 @@ begin
 
   select * into v_sub from public.subscriptions where user_id = v_uid for update;
   v_is_paid := (v_sub.status = 'active' and (v_sub.expires_at is null or v_sub.expires_at > now()));
+  v_trial_left := case when v_sub.status = 'trial' then greatest(0, 3 - v_sub.trial_attempts_used) else 0 end;
+
+  if v_client_sub_id is not null then
+    select * into v_existing
+    from public.test_attempts
+    where user_id = v_uid and client_submission_id = v_client_sub_id;
+    if found then
+      return jsonb_build_object(
+        'id', v_existing.id,
+        'test_id', v_existing.test_id,
+        'score', v_existing.score,
+        'max_score', v_existing.max_score,
+        'right', coalesce((v_existing.payload->>'right')::integer, 0),
+        'wrong', coalesce((v_existing.payload->>'wrong')::integer, 0),
+        'skipped', coalesce((v_existing.payload->>'skipped')::integer, 0),
+        'source', coalesce(v_existing.payload->>'source', case when v_is_paid then 'paid' else 'trial' end),
+        'trial_left', v_trial_left,
+        'is_paid_active', v_is_paid,
+        'deduped', true,
+        'review', coalesce(v_existing.payload->'review', '[]'::jsonb)
+      );
+    end if;
+  end if;
+
+  if not exists (
+    select 1 from public.mcq_questions q
+    join public.mcq_answers a on a.question_id = q.id
+    where q.set_code = p_test_id
+  ) then
+    raise exception 'Unknown test set: %', p_test_id;
+  end if;
 
   if v_is_paid then
     v_source := 'paid';
-    v_trial_left := greatest(0, 3 - v_sub.trial_attempts_used);
   elsif v_sub.status = 'trial' and v_sub.trial_attempts_used < 3 then
     update public.subscriptions
       set trial_attempts_used = trial_attempts_used + 1,
@@ -539,6 +646,10 @@ begin
   else
     raise exception 'Trial limit reached or subscription inactive';
   end if;
+
+  insert into public.test_attempts (user_id, test_id, score, max_score, payload, client_submission_id)
+  values (v_uid, p_test_id, 0, 0, coalesce(p_payload, '{}'::jsonb), v_client_sub_id)
+  returning id into v_attempt_id;
 
   for v_rec in
     select q.id, q.sort_order, a.correct_option, a.explanation
@@ -566,8 +677,8 @@ begin
       v_correct := false;
     end if;
 
-    insert into public.question_attempts (user_id, question_id, selected_option, is_correct)
-    values (v_uid, v_rec.id, v_pick, v_correct);
+    insert into public.question_attempts (user_id, attempt_id, question_id, selected_option, is_correct)
+    values (v_uid, v_attempt_id, v_rec.id, v_pick, v_correct);
 
     v_review := v_review || jsonb_build_object(
       'id', v_rec.id,
@@ -584,14 +695,36 @@ begin
 
   v_score := v_right - (v_wrong * 0.25);
 
-  insert into public.test_attempts (user_id, test_id, score, max_score, payload)
-  values (
-    v_uid, p_test_id, v_score, v_max,
-    coalesce(p_payload, '{}'::jsonb) || jsonb_build_object(
+  update public.test_attempts
+  set score = v_score,
+      max_score = v_max,
+      payload = coalesce(p_payload, '{}'::jsonb) || jsonb_build_object(
       'right', v_right, 'wrong', v_wrong, 'skipped', v_skipped,
-      'source', v_source, 'answers', p_answers
+      'source', v_source, 'answers', p_answers, 'review', v_review
     )
-  ) returning id into v_attempt_id;
+  where id = v_attempt_id;
+
+  if v_is_paid then
+    insert into public.user_tracked_items
+      (user_id, client_event_id, form_id, source_type, status, metric_value, payload)
+    values (
+      v_uid,
+      'test:' || v_attempt_id::text,
+      'test:' || p_test_id,
+      'test_attempt',
+      'completed',
+      greatest(0, v_score),
+      jsonb_build_object(
+        'attempt_id', v_attempt_id, 'test_id', p_test_id, 'max_score', v_max,
+        'right', v_right, 'wrong', v_wrong, 'skipped', v_skipped
+      )
+    )
+    on conflict (user_id, client_event_id) do update set
+      metric_value = excluded.metric_value,
+      status = excluded.status,
+      payload = excluded.payload,
+      updated_at = now();
+  end if;
 
   return jsonb_build_object(
     'id', v_attempt_id,
@@ -604,6 +737,7 @@ begin
     'source', v_source,
     'trial_left', v_trial_left,
     'is_paid_active', v_is_paid,
+    'deduped', false,
     'review', v_review
   );
 end;
@@ -612,7 +746,52 @@ $$;
 revoke execute on function public.submit_and_score_test(text, jsonb, jsonb) from public, anon;
 grant execute on function public.submit_and_score_test(text, jsonb, jsonb) to authenticated;
 
--- 6d. Paid-only leaderboard rank calculation (excludes trial/expired/revoked)
+-- 6d. Paid leaderboard sums test points and non-test tracking metrics once each.
+create or replace view public.v_paid_leaderboard as
+with paid_users as (
+  select s.user_id
+  from public.subscriptions s
+  where s.status = 'active' and (s.expires_at is null or s.expires_at > now())
+), test_agg as (
+  select ta.user_id,
+         coalesce(sum(greatest(0::numeric, ta.score)), 0)::numeric(12,2) as test_score_sum,
+         coalesce(avg(greatest(0::numeric, ta.score) / nullif(ta.max_score, 0) * 100.0), 0)::numeric(6,2) as avg_pct,
+         count(*)::integer as test_count
+  from public.test_attempts ta
+  join paid_users pu on pu.user_id = ta.user_id
+  group by ta.user_id
+), tracked_agg as (
+  select uti.user_id,
+         coalesce(sum(uti.metric_value), 0)::numeric(12,2) as tracked_metric_sum,
+         count(*)::integer as tracked_count
+  from public.user_tracked_items uti
+  join paid_users pu on pu.user_id = uti.user_id
+  where uti.source_type <> 'test_attempt'
+    and uti.status in ('completed','answered','saved','verified')
+  group by uti.user_id
+), combined as (
+  select pu.user_id,
+         coalesce(ta.test_score_sum, 0)::numeric(12,2) as test_score_sum,
+         coalesce(tr.tracked_metric_sum, 0)::numeric(12,2) as tracked_metric_sum,
+         (coalesce(ta.test_score_sum, 0) + coalesce(tr.tracked_metric_sum, 0))::numeric(12,2) as total_score,
+         coalesce(ta.avg_pct, 0)::numeric(6,2) as avg_pct,
+         coalesce(ta.test_count, 0) + coalesce(tr.tracked_count, 0) as entry_count
+  from paid_users pu
+  left join test_agg ta on ta.user_id = pu.user_id
+  left join tracked_agg tr on tr.user_id = pu.user_id
+  where coalesce(ta.test_count, 0) + coalesce(tr.tracked_count, 0) > 0
+)
+select user_id, total_score, test_score_sum, tracked_metric_sum, avg_pct, entry_count,
+       row_number() over (
+         order by total_score desc, test_score_sum desc, avg_pct desc, entry_count desc, user_id asc
+       )::integer as rnk,
+       count(*) over ()::integer as total_users
+from combined;
+
+revoke all on public.v_paid_leaderboard from public, anon, authenticated;
+
+-- Active, unexpired paid users with at least one completed metric are eligible.
+-- Ties: total sum, test-score sum, average percentage, entry count, then user_id.
 create or replace function public.get_my_leaderboard_rank()
 returns jsonb
 language plpgsql
@@ -622,59 +801,44 @@ as $$
 declare
   v_uid uuid := (select auth.uid());
   v_is_paid boolean;
-  v_rank integer := null;
-  v_total integer := 0;
-  v_avg_pct numeric(6,2) := null;
+  v_row public.v_paid_leaderboard%rowtype;
+  v_total integer;
 begin
   if v_uid is null then
     raise exception 'Authentication required';
   end if;
-
   v_is_paid := public.has_active_subscription(v_uid);
-
-  with paid_scores as (
-    select
-      ta.user_id,
-      avg(greatest(0, ta.score) / nullif(ta.max_score, 0) * 100.0) as avg_pct
-    from public.test_attempts ta
-    join public.subscriptions s on s.user_id = ta.user_id
-    where s.status = 'active'
-      and (s.expires_at is null or s.expires_at > now())
-    group by ta.user_id
-  ),
-  ranked as (
-    select
-      user_id,
-      avg_pct,
-      rank() over (order by avg_pct desc) as rnk,
-      count(*) over () as tot
-    from paid_scores
-  )
-  select r.rnk, r.tot, round(r.avg_pct, 2)
-  into v_rank, v_total, v_avg_pct
-  from ranked r
-  where r.user_id = v_uid;
-
+  select count(*)::integer into v_total from public.v_paid_leaderboard;
   if not v_is_paid then
     return jsonb_build_object(
       'eligible', false,
       'rank', null,
-      'total', coalesce((
-        select count(distinct ta.user_id)
-        from public.test_attempts ta
-        join public.subscriptions s on s.user_id = ta.user_id
-        where s.status = 'active'
-          and (s.expires_at is null or s.expires_at > now())
-      ), 0),
-      'avg_pct', null
+      'total', coalesce(v_total, 0),
+      'total_score', 0,
+      'test_score_sum', 0,
+      'tracked_metric_sum', 0,
+      'avg_pct', null,
+      'entry_count', 0
     );
   end if;
 
+  select * into v_row from public.v_paid_leaderboard where user_id = v_uid;
+  if v_row.user_id is null then
+    return jsonb_build_object(
+      'eligible', false, 'rank', null, 'total', coalesce(v_total, 0),
+      'total_score', 0, 'test_score_sum', 0, 'tracked_metric_sum', 0,
+      'avg_pct', null, 'entry_count', 0
+    );
+  end if;
   return jsonb_build_object(
     'eligible', true,
-    'rank', v_rank,
-    'total', v_total,
-    'avg_pct', v_avg_pct
+    'rank', v_row.rnk,
+    'total', coalesce(v_row.total_users, v_total, 0),
+    'total_score', coalesce(v_row.total_score, 0),
+    'test_score_sum', coalesce(v_row.test_score_sum, 0),
+    'tracked_metric_sum', coalesce(v_row.tracked_metric_sum, 0),
+    'avg_pct', v_row.avg_pct,
+    'entry_count', coalesce(v_row.entry_count, 0)
   );
 end;
 $$;

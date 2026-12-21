@@ -105,6 +105,90 @@ var sb = (sbConfigured && window.supabase && typeof window.supabase.createClient
   : null;
 var sbUser = null;
 var sbProfileSynced = false;
+var sessionHydration = null;
+
+function logSupabaseFailure(action, error) {
+  console.error('[Supabase] ' + action + ' failed:', error);
+  return error;
+}
+function supabaseResult(result, action) {
+  if (result.error) throw result.error;
+  return result.data;
+}
+function newClientId() {
+  return window.crypto && window.crypto.randomUUID
+    ? window.crypto.randomUUID()
+    : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+function trackPaidEvent(event) {
+  if (!sb || !sbUser || !isPaidActive()) return Promise.resolve(false);
+  return sb.from('user_tracked_items').upsert({
+    user_id: sbUser.id,
+    client_event_id: event.id,
+    form_id: event.formId,
+    source_type: event.source,
+    status: event.status,
+    metric_value: event.value,
+    payload: event.payload || {}
+  }, { onConflict: 'user_id,client_event_id' }).then(function (res) {
+    supabaseResult(res, 'save tracked event ' + event.id);
+    return true;
+  });
+}
+function loadTestHistory() {
+  if (!sb || !sbUser) return Promise.resolve();
+  return sb.from('test_attempts').select('id,test_id,score,max_score,payload,created_at')
+    .eq('user_id', sbUser.id).order('created_at', { ascending: true })
+    .then(function (res) {
+      var rows = supabaseResult(res, 'load test_attempts');
+      if (!Array.isArray(rows)) throw new Error('test_attempts returned invalid data');
+      user.history = rows.map(function (row) {
+        var payload = row.payload || {};
+        return {
+          id: row.id, date: new Date(row.created_at).getTime(), testId: row.test_id,
+          testName: (TESTS.filter(function (x) { return x.id === row.test_id; })[0] || { name: row.test_id }).name,
+          score: Number(row.score), max: Number(row.max_score),
+          right: payload.right || 0, wrong: payload.wrong || 0, skipped: payload.skipped || 0,
+          answers: payload.answers || [], source: payload.source || 'paid', review: payload.review || null
+        };
+      });
+    });
+}
+function loadTrackedQuestions() {
+  if (!sb || !sbUser || !isPaidActive()) return Promise.resolve();
+  return sb.from('user_tracked_items')
+    .select('client_event_id,form_id,source_type,status,payload,created_at')
+    .eq('user_id', sbUser.id)
+    .in('source_type', ['form_submission', 'function_output'])
+    .then(function (res) {
+      var rows = supabaseResult(res, 'load tracked questions and outputs');
+      if (!Array.isArray(rows)) throw new Error('user_tracked_items returned invalid data');
+      var all = store.get('cee_qa') || [];
+      var mine = all.filter(function (row) { return row.email === user.email; });
+      rows.forEach(function (row) {
+        if (row.source_type !== 'form_submission' || row.form_id !== 'ask-question') return;
+        var payload = row.payload || {};
+        var id = Number(String(row.client_event_id).slice(4));
+        if (!id || !payload.question) return;
+        var saved = mine.filter(function (question) { return question.id === id; })[0];
+        if (!saved) {
+          saved = {
+            id: id, email: user.email, name: user.name, to: payload.recipient,
+            subject: payload.subject, text: payload.question,
+            date: new Date(payload.submitted_at || row.created_at).getTime(),
+            status: 'pending', answers: [], note: ''
+          };
+          mine.push(saved);
+        }
+        var output = rows.filter(function (item) { return item.client_event_id === 'answer:' + id; })[0];
+        if (output && output.payload && output.payload.answer && !saved.answers.length) {
+          saved.status = 'answered';
+          saved.answers.push({ by: 'Teaching assistant', text: output.payload.answer });
+        }
+      });
+      store.set('cee_qa', all.filter(function (row) { return row.email !== user.email; }).concat(mine));
+    });
+}
 
 function isDevMode() { return /[?&]dev\b/.test(location.search); }
 
@@ -124,70 +208,81 @@ function googleSignIn() {
       queryParams: { prompt: 'select_account' }
     }
   }).then(function (res) {
-    if (res && res.error) fail(res.error.message || 'Google sign-in failed. Please try again.');
-  }).catch(function () {
+    if (res && res.error) {
+      logSupabaseFailure('Google sign-in', res.error);
+      fail(res.error.message || 'Google sign-in failed. Please try again.');
+    }
+  }).catch(function (error) {
+    logSupabaseFailure('Google sign-in', error);
     fail('Could not reach Google. Check your internet connection and try again.');
   });
 }
 
 function applySupabaseSession(session) {
   if (!session || !session.user || !session.user.email) return Promise.resolve(false);
-  if (sbUser && sbUser.id === session.user.id && user) return Promise.resolve(true);
+  if (sbUser && sbUser.id === session.user.id && user && sbProfileSynced) return Promise.resolve(true);
+  if (sessionHydration) return sessionHydration;
   sbUser = session.user;
+  sbProfileSynced = false;
   var email = session.user.email.toLowerCase();
   var meta = session.user.user_metadata || {};
   var displayName = meta.full_name || meta.name || email.split('@')[0];
   user = users[email] || { name: displayName, email: email, plan: null, sets: 0, setsTotal: 0, attempts: 3, history: [] };
   if (!user.name && displayName) user.name = displayName;
   store.set('cee_cur', email);
-  return syncProfileFromSupabase().then(function () {
+  var hydration = syncProfileFromSupabase().then(function () {
     syncAttempts(); saveUser(); window.showDash();
     return true;
+  }).catch(function (error) {
+    sbUser = null; sbProfileSynced = false; user = null;
+    showLogin();
+    throw error;
+  });
+  sessionHydration = hydration;
+  return hydration.then(function (value) {
+    if (sessionHydration === hydration) sessionHydration = null;
+    return value;
+  }, function (error) {
+    if (sessionHydration === hydration) sessionHydration = null;
+    throw error;
   });
 }
 
 function loadMcqSet(setCode) {
   if (!sb || !sbUser) return Promise.resolve();
   return sb.rpc('get_mcq_set', { p_set_code: setCode }).then(function (res) {
-    if (res.error || !Array.isArray(res.data)) return;
+    var rows = supabaseResult(res, 'get_mcq_set(' + setCode + ')');
+    if (!Array.isArray(rows)) throw new Error('get_mcq_set(' + setCode + ') returned invalid data');
+    if (!rows.length) throw new Error('get_mcq_set(' + setCode + ') returned no questions');
     var t = TESTS.filter(function (x) { return x.id === setCode; })[0];
     if (!t) return;
-    t.qs = res.data.map(function (q) {
+    t.qs = rows.map(function (q) {
       return [q.subject, q.prompt, q.options, null, '', q.id];
     });
-  }).catch(function () {});
+  });
 }
 
 function refreshEntitlement(rerender) {
   if (!sb || !sbUser) return Promise.resolve();
   return sb.rpc('get_my_entitlement').then(function (res) {
-    if (!res.error && res.data) {
-      entitlement = res.data;
-      sbProfileSynced = true;
-      user.plan = entitlement.plan || 'trial';
-      user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
-      saveUser();
-    }
-    var jobs = [loadMcqSet('t1')];
+    entitlement = supabaseResult(res, 'get_my_entitlement');
+    if (!entitlement) throw new Error('get_my_entitlement returned no data');
+    sbProfileSynced = true;
+    user.plan = entitlement.plan || 'trial';
+    user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
+    saveUser();
+    var jobs = [loadMcqSet('t1'), loadTestHistory()];
     if (isPaidActive()) {
-      jobs.push(sb.rpc('get_my_leaderboard_rank').then(function (r) { if (!r.error && r.data) paidRank = r.data; }).catch(function () {}));
+      jobs.push(sb.rpc('get_my_leaderboard_rank').then(function (r) {
+        paidRank = supabaseResult(r, 'get_my_leaderboard_rank');
+        if (!paidRank) throw new Error('get_my_leaderboard_rank returned no data');
+      }));
       jobs.push(sb.from('saved_questions').select('question_id').eq('user_id', sbUser.id).then(function (r) {
-        if (!r.error && Array.isArray(r.data)) user.marks = r.data.map(function (x) { return x.question_id; });
-      }).catch(function () {}));
-      jobs.push(sb.from('test_attempts').select('id,test_id,score,max_score,payload,created_at').eq('user_id', sbUser.id).order('created_at', { ascending: true }).then(function (r) {
-        if (!r.error && Array.isArray(r.data)) {
-          user.history = r.data.map(function (row) {
-            var pl = row.payload || {};
-            return {
-              id: row.id, date: new Date(row.created_at).getTime(), testId: row.test_id,
-              testName: (TESTS.filter(function (x) { return x.id === row.test_id; })[0] || { name: row.test_id }).name,
-              score: Number(row.score), max: Number(row.max_score),
-              right: pl.right || 0, wrong: pl.wrong || 0, skipped: pl.skipped || 0,
-              answers: pl.answers || [], source: pl.source || 'paid', review: pl.review || null
-            };
-          });
-        }
-      }).catch(function () {}));
+        var rows = supabaseResult(r, 'load saved_questions');
+        if (!Array.isArray(rows)) throw new Error('saved_questions returned invalid data');
+        user.marks = rows.map(function (x) { return x.question_id; });
+      }));
+      jobs.push(loadTrackedQuestions());
     } else {
       paidRank = { eligible: false, rank: null, total: 0, avg_pct: null };
     }
@@ -196,29 +291,51 @@ function refreshEntitlement(rerender) {
     if (rerender === 'me') window.showProfile();
     else if (rerender === 'plans') window.showPackages();
     else if (rerender === 'home') window.showDash();
-  }).catch(function () {});
+  }).catch(function (error) {
+    logSupabaseFailure('refresh entitlement and user data', error);
+    if (!rerender) throw error;
+    alert('Could not refresh account data. Check the Console and try again.');
+    return false;
+  });
 }
 
 function syncProfileFromSupabase() {
   if (!sb || !sbUser) return Promise.resolve();
   return sb.from('profiles').select('*').eq('id', sbUser.id).maybeSingle().then(function (res) {
-    if (!res.error && res.data) {
-      var p = res.data;
-      sbProfileSynced = true;
-      user.name = p.name || user.name;
-      user.phone = p.phone || '';
-      user.district = p.district || '';
-      user.target = p.target || 'Not decided';
-      user.year = p.year || '';
-      if (p.streak_last) user.streak = { last: p.streak_last, count: p.streak_count || 0 };
-    }
+    var profile = supabaseResult(res, 'load profile');
+    if (profile) return profile;
+    var metadata = sbUser.user_metadata || {};
+    return sb.from('profiles').insert({
+      id: sbUser.id,
+      email: sbUser.email.toLowerCase(),
+      name: metadata.full_name || metadata.name || sbUser.email.split('@')[0]
+    }).select('*').single().then(function (inserted) {
+      return supabaseResult(inserted, 'create missing profile');
+    });
+  }).then(function (profile) {
+    if (!profile) throw new Error('Profile lookup returned no row for authenticated user');
+    sbProfileSynced = true;
+    user.name = profile.name || user.name;
+    user.phone = profile.phone || '';
+    user.district = profile.district || '';
+    user.target = profile.target || 'Not decided';
+    user.year = profile.year || '';
+    if (profile.streak_last) user.streak = { last: profile.streak_last, count: profile.streak_count || 0 };
     return refreshEntitlement();
-  }).catch(function () {});
+  });
 }
 
 function logout() {
   stopTimer(); T = null; user = null; sbUser = null; sbProfileSynced = false; store.set('cee_cur', null);
-  if (sb) { sb.auth.signOut().finally(showLogin); }
+  if (sb) {
+    sb.auth.signOut().then(function (res) {
+      if (res.error) throw res.error;
+      showLogin();
+    }).catch(function (error) {
+      logSupabaseFailure('sign out', error);
+      alert('Could not sign out cleanly. Check the Console and reload.');
+    });
+  }
   else showLogin();
 }
 function resetDemo() { store.set('cee_free_used', 0); user.plan = null; user.sets = 0; user.setsTotal = 0; user.attempts = 3; user.history = []; saveUser(); window.showDash(); }
@@ -436,7 +553,10 @@ function startTest(id) {
   var t = TESTS.filter(function (x) { return x.id === id; })[0];
   if (!t) return;
   if (!t.qs.length && sb && sbUser) {
-    loadMcqSet(id).then(function () { if (t.qs.length) startTest(id); });
+    loadMcqSet(id).then(function () { if (t.qs.length) startTest(id); }).catch(function (error) {
+      logSupabaseFailure('load test questions', error);
+      alert(error.message || 'Could not load test questions. Check the Console.');
+    });
     return;
   }
   var pf = user.prefs || {};
@@ -456,13 +576,16 @@ function beginTest(id) {
   var t = TESTS.filter(function (x) { return x.id === id; })[0];
   if (!t) return;
   if (!t.qs.length && sb && sbUser) {
-    loadMcqSet(id).then(function () { if (t.qs.length) startTest(id); });
+    loadMcqSet(id).then(function () { if (t.qs.length) startTest(id); }).catch(function (error) {
+      logSupabaseFailure('load test questions', error);
+      alert(error.message || 'Could not load test questions. Check the Console.');
+    });
     return;
   }
   user.prefs = { shuffleOpts: document.getElementById('pfShuffle').checked, elimMode: document.getElementById('pfElim').checked }; saveUser();
   var seed = Date.now() % 9973;
   T = {
-    t: t, i: 0, flt: 'all', prefs: user.prefs, end: Date.now() + t.mins * 60000,
+    t: t, i: 0, flt: 'all', prefs: user.prefs, end: Date.now() + t.mins * 60000, submissionId: newClientId(),
     ans: t.qs.map(function () { return -1; }), flag: t.qs.map(function () { return false; }),
     elim: t.qs.map(function () { return []; }), qSec: t.qs.map(function () { return 0; }),
     optMap: t.qs.map(function (q, i) { var a = q[2].map(function (_, k) { return k; }); return user.prefs.shuffleOpts ? seedShuffle(a, seed + i * 7 + 1) : a; })
@@ -530,7 +653,7 @@ function submitTest(auto) {
     sb.rpc('submit_and_score_test', {
       p_test_id: entry.testId,
       p_answers: entry.answers,
-      p_payload: { auto: entry.auto, qSec: entry.qSec }
+      p_payload: { auto: entry.auto, qSec: entry.qSec, client_submission_id: T.submissionId }
     }).then(function (res) {
       if (res && !res.error && res.data) {
         var d = res.data;
@@ -552,10 +675,12 @@ function submitTest(auto) {
         user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
         window.showResult(entry.id);
       } else {
+        if (res && res.error) logSupabaseFailure('submit_and_score_test', res.error);
         alert((res && res.error && res.error.message) || 'Could not submit test. Check subscription status.');
         store.set(runKey(), null); T = null; window.showDash();
       }
-    }).catch(function () {
+    }).catch(function (error) {
+      logSupabaseFailure('submit_and_score_test', error);
       alert('Network error submitting test. Try again.');
     });
     return;
@@ -777,13 +902,38 @@ function askSubmit(e) {
   syncAttempts(); if (locked(user)) { showAsk(); return; }
   var text = document.getElementById('asktxt').value.trim(), err = document.getElementById('askerr');
   if (text.length < 8) { err.textContent = 'Write your question in a few words (at least 8 characters).'; return; }
-  var r = { id: Date.now(), email: user.email, name: user.name, to: document.getElementById('askto').value, subject: document.getElementById('asksub').value, text: text, date: Date.now(), status: 'pending', answers: [], note: '' };
+  var r = { id: Date.now() + Math.floor(Math.random() * 1000), email: user.email, name: user.name, to: document.getElementById('askto').value, subject: document.getElementById('asksub').value, text: text, date: Date.now(), status: 'pending', answers: [], note: '' };
   if (r.to === 'ta') {
     var m = autoAnswer(text);
     if (m) { r.status = 'answered'; r.answers.push({ by: 'Teaching assistant', text: m.q[4] + ' Related practice question: ' + m.q[1] }); }
     else r.note = 'No quick answer found, so this was passed to an MBBS mentor.';
   } else r.note = 'An MBBS mentor will reply here.';
-  var qa = store.get('cee_qa') || []; qa.push(r); store.set('cee_qa', qa); showAsk();
+  var qa = store.get('cee_qa') || []; qa.push(r); store.set('cee_qa', qa);
+  var submitButton = e.submitter || document.querySelector('#askf button[type="submit"]');
+  if (submitButton) submitButton.disabled = true;
+  var events = [{
+    id: 'ask:' + r.id,
+    formId: 'ask-question',
+    source: 'form_submission',
+    status: 'completed',
+    value: 1,
+    payload: { subject: r.subject, recipient: r.to, question: r.text, submitted_at: new Date(r.date).toISOString() }
+  }];
+  if (r.answers.length) events.push({
+    id: 'answer:' + r.id,
+    formId: 'auto-answer',
+    source: 'function_output',
+    status: 'completed',
+    value: 1,
+    payload: { answer: r.answers[0].text }
+  });
+  Promise.all(events.map(trackPaidEvent)).then(function () {
+    showAsk();
+  }).catch(function (error) {
+    logSupabaseFailure('save question submission', error);
+    if (submitButton) submitButton.disabled = false;
+    err.textContent = 'Your question is saved on this device, but cloud sync failed. Check the Console and try again.';
+  });
 }
 function adminQA() {
   var qa = (store.get('cee_qa') || []).filter(function (r) { return r.status === 'pending'; }).reverse();
@@ -825,10 +975,25 @@ function toggleMark(id, btn) {
   if (adding) m.push(id); else m.splice(k, 1);
   user.marks = m; saveUser();
   if (btn) btn.textContent = isMarked(id) ? 'Saved' : 'Save question';
-  if (sb && sbUser) {
-    if (adding) sb.from('saved_questions').upsert({ user_id: sbUser.id, question_id: id }, { onConflict: 'user_id,question_id' });
-    else sb.from('saved_questions').delete().eq('user_id', sbUser.id).eq('question_id', id);
-  }
+  var save = adding
+    ? sb.from('saved_questions').upsert({ user_id: sbUser.id, question_id: id }, { onConflict: 'user_id,question_id' })
+    : sb.from('saved_questions').delete().eq('user_id', sbUser.id).eq('question_id', id);
+  save.then(function (res) {
+    supabaseResult(res, adding ? 'save bookmark' : 'remove bookmark');
+    return trackPaidEvent({
+      id: 'bookmark:' + id,
+      formId: id,
+      source: 'bookmark',
+      status: adding ? 'saved' : 'deleted',
+      value: adding ? 1 : 0,
+      payload: { question_id: id }
+    });
+  }).catch(function (error) {
+    logSupabaseFailure(adding ? 'save bookmark' : 'remove bookmark', error);
+    if (adding) m.splice(m.indexOf(id), 1); else m.push(id);
+    user.marks = m; saveUser();
+    if (btn) btn.textContent = isMarked(id) ? 'Saved' : 'Save question';
+  });
 }
 function dailyDone() { return !!(user.streak && user.streak.last === today()); }
 function updateStreak() {
@@ -836,6 +1001,19 @@ function updateStreak() {
   if (st.last === today()) return;
   st.count = st.last === today(new Date(Date.now() - 864e5)) ? st.count + 1 : 1; st.last = today();
   user.streak = st; saveUser();
+  if (sb && sbUser) {
+    sb.from('profiles').update({ streak_last: st.last, streak_count: st.count }).eq('id', sbUser.id)
+      .then(function (res) { supabaseResult(res, 'update profile streak'); })
+      .catch(function (error) { logSupabaseFailure('update profile streak', error); });
+    trackPaidEvent({
+      id: 'streak:' + st.last,
+      formId: 'daily-practice',
+      source: 'streak',
+      status: 'completed',
+      value: 1,
+      payload: { count: st.count, date: st.last }
+    }).catch(function (error) { logSupabaseFailure('save streak metric', error); });
+  }
 }
 function practiceSection() {
   var wk = weakest(), saved = (user.marks || []).length, st = user.streak || { count: 0 };
@@ -857,7 +1035,7 @@ function startPractice(kind) {
   else if (kind === 'mistakes') { items = mistakeItems().slice(0, 8); title = 'Mistake drill'; }
   else { items = (user.marks || []).map(byId).filter(Boolean); title = 'Saved questions'; }
   if (!items.length) return;
-  P = { kind: kind, title: title, items: items, i: 0, pick: -1, right: 0 };
+  P = { id: newClientId(), kind: kind, title: title, items: items, i: 0, pick: -1, right: 0, tracked: false };
   renderPractice();
 }
 function renderPractice() {
@@ -865,6 +1043,17 @@ function renderPractice() {
   if (P.i >= P.items.length) {
     if (P.kind === 'daily') updateStreak();
     var st = user.streak ? user.streak.count : 0;
+    if (!P.tracked) {
+      P.tracked = true;
+      trackPaidEvent({
+        id: 'practice:' + P.id,
+        formId: P.kind,
+        source: 'function_output',
+        status: 'completed',
+        value: P.right,
+        payload: { title: P.title, correct: P.right, total: P.items.length }
+      }).catch(function (error) { logSupabaseFailure('save practice result', error); });
+    }
     $app.innerHTML = h + '<div class="panel p-6"><h2 class="text-2xl font-bold">' + P.title + ' finished</h2><p class="text-3xl font-bold mt-2">' + P.right + ' of ' + P.items.length + ' correct</p>' +
       (P.kind === 'daily' ? '<p class="mu mt-2">Streak: ' + st + ' day' + (st === 1 ? '' : 's') + '.</p>' : '') + '<button class="btn mt-5" onclick="showDash()">Back to dashboard</button></div>';
     return;
@@ -885,12 +1074,12 @@ function pickP(k) { P.pick = k; if (k === P.items[P.i].q[3]) P.right++; renderPr
 function nextP() { P.i++; P.pick = -1; renderPractice(); }
 
 function runKey() { return 'cee_run_' + user.email; }
-function persist() { if (T) store.set(runKey(), { id: T.t.id, i: T.i, ans: T.ans, flag: T.flag, end: T.end, optMap: T.optMap, elim: T.elim, qSec: T.qSec, prefs: T.prefs }); }
+function persist() { if (T) store.set(runKey(), { id: T.t.id, i: T.i, ans: T.ans, flag: T.flag, end: T.end, submissionId: T.submissionId, optMap: T.optMap, elim: T.elim, qSec: T.qSec, prefs: T.prefs }); }
 function resumeTest() {
   var r = store.get(runKey()), t = r && TESTS.filter(function (e) { return e.id === r.id; })[0];
   if (!t) { showDash(); return; }
   var idm = t.qs.map(function (q) { return q[2].map(function (_, k) { return k; }); });
-  T = { t: t, i: r.i, ans: r.ans, flag: r.flag, end: r.end, flt: 'all', prefs: r.prefs || {}, optMap: r.optMap || idm,
+  T = { t: t, i: r.i, ans: r.ans, flag: r.flag, end: r.end, submissionId: r.submissionId || newClientId(), flt: 'all', prefs: r.prefs || {}, optMap: r.optMap || idm,
     elim: r.elim || t.qs.map(function () { return []; }), qSec: r.qSec || t.qs.map(function () { return 0; }) };
   if (T.end <= Date.now()) { submitTest(true); return; }
   stopTimer(); timerId = setInterval(tick, 1000); renderTest();
@@ -954,6 +1143,7 @@ function showAdmin() {
   }
   $app.innerHTML = h + '<div class="panel p-5 mu">Checking admin session…</div>';
   sb.auth.getSession().then(function (r) {
+    if (r.error) throw r.error;
     var session = r && r.data && r.data.session;
     if (!session) {
       $app.innerHTML = h + '<div class="panel p-5 space-y-3"><p class="mu text-sm">Sign in with your admin Google account first.</p><button id="gbtn" class="btn w-full" onclick="googleSignIn()">Continue with Google</button><p id="lerr" class="text-sm" style="color:var(--bad)"></p></div>';
@@ -976,6 +1166,9 @@ function showAdmin() {
       document.getElementById('admamt').value = sel.getAttribute('data-price') || 0;
     });
     document.getElementById('admf').addEventListener('submit', adminUnlockSubmit);
+  }).catch(function (error) {
+    logSupabaseFailure('load admin session', error);
+    $app.innerHTML = h + '<div class="panel p-5 text-sm" role="alert">Could not load the admin session. Check the Console and reload.</div>';
   });
 }
 function adminUnlockSubmit(e) {
@@ -996,15 +1189,19 @@ function adminUnlockSubmit(e) {
     p_days: days > 0 ? days : null
   }).then(function (res) {
     btn.disabled = false; btn.textContent = 'Unlock subscription';
-    if (res.error) { msg.style.color = 'var(--bad)'; msg.textContent = res.error.message || 'Unlock failed.'; return; }
+    if (res.error) {
+      logSupabaseFailure('admin_unlock_subscription', res.error);
+      msg.style.color = 'var(--bad)'; msg.textContent = res.error.message || 'Unlock failed.'; return;
+    }
     var d = res.data || {};
     msg.style.color = 'var(--ok)';
     msg.textContent = 'Unlocked ' + (d.email || email) + ' → ' + (d.plan || pkg) + ' (active' + (d.expires_at ? ', until ' + fmtDate(d.expires_at) : ', no expiry') + ').';
     document.getElementById('admmail').value = '';
     document.getElementById('admref').value = '';
-  }).catch(function () {
+  }).catch(function (error) {
+    logSupabaseFailure('admin_unlock_subscription', error);
     btn.disabled = false; btn.textContent = 'Unlock subscription';
-    msg.style.color = 'var(--bad)'; msg.textContent = 'Network error. Try again.';
+    msg.style.color = 'var(--bad)'; msg.textContent = error.message || 'Network error. Check the Console and try again.';
   });
 }
 function decidePay(id, ok) {
@@ -1090,10 +1287,25 @@ function saveProfile(e) {
   if (name.length < 2) { err.textContent = 'Enter your full name.'; return; }
   if (phone && !/^(\+977)?9\d{9}$/.test(phone.replace(/[\s-]/g, ''))) { err.textContent = 'Enter a valid Nepali mobile number, like 98XXXXXXXX.'; return; }
   if (year && !/^20\d{2}$/.test(year)) { err.textContent = 'Enter the exam year as four digits, like 2083.'; return; }
-  user.name = name; user.phone = phone; user.year = year;
-  user.district = document.getElementById('pdist').value.trim();
-  user.target = document.getElementById('ptarget').value;
-  saveUser(); showProfile(true);
+  var profile = {
+    name: name,
+    phone: phone,
+    year: year,
+    district: document.getElementById('pdist').value.trim(),
+    target: document.getElementById('ptarget').value
+  };
+  var save = sb && sbUser
+    ? sb.from('profiles').update(profile).eq('id', sbUser.id).select('id').single()
+    : Promise.resolve({ data: { id: null }, error: null });
+  save.then(function (res) {
+    supabaseResult(res, 'update profile');
+    user.name = profile.name; user.phone = profile.phone; user.year = profile.year;
+    user.district = profile.district; user.target = profile.target;
+    saveUser(); showProfile(true);
+  }).catch(function (error) {
+    logSupabaseFailure('update profile', error);
+    err.textContent = error.message || 'Could not save your profile. Check the Console and try again.';
+  });
 }
 
 function showResult(id) {
@@ -1159,19 +1371,22 @@ function readAuthError() {
   if (sb) {
     sb.auth.onAuthStateChange(function (event, session) {
       if (event === 'SIGNED_IN' && session && (!sbUser || sbUser.id !== session.user.id)) {
-        applySupabaseSession(session);
+        applySupabaseSession(session).catch(function (error) { logSupabaseFailure('auth state hydration', error); });
       } else if (event === 'SIGNED_OUT') {
-        sbUser = null; sbProfileSynced = false; user = null; store.set('cee_cur', null); showLogin();
+        sbUser = null; sbProfileSynced = false; sessionHydration = null; user = null; store.set('cee_cur', null); showLogin();
       }
     });
     sb.auth.getSession().then(function (res) {
+      if (res.error) throw res.error;
       var session = res && res.data && res.data.session;
       if (session) return applySupabaseSession(session);
       showLogin();
       if (authErr) { var e = document.getElementById('lerr'); if (e) e.textContent = authErr; }
-    }).catch(function () {
+    }).catch(function (error) {
+      logSupabaseFailure('restore auth session', error);
       showLogin();
-      if (authErr) { var e = document.getElementById('lerr'); if (e) e.textContent = authErr; }
+      var e = document.getElementById('lerr');
+      if (e) e.textContent = authErr || 'Could not restore your sign-in session. Check the Console and reload.';
     });
     return;
   }
