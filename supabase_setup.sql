@@ -15,7 +15,7 @@ create table if not exists public.profiles (
   target text default 'Not decided',
   year text default '',
   plan text,
-  free_attempts_used integer not null default 0 check (free_attempts_used >= 0 and free_attempts_used <= 3),
+  free_attempts_used integer not null default 0 check (free_attempts_used >= 0 and free_attempts_used <= 5),
   sets_remaining integer not null default 0 check (sets_remaining >= 0),
   sets_total integer not null default 0 check (sets_total >= 0),
   marks text[] not null default '{}',
@@ -31,7 +31,7 @@ create table if not exists public.subscriptions (
   user_id uuid primary key references auth.users (id) on delete cascade,
   plan text not null default 'trial' check (plan in ('trial', 'pkg1', 'pkg2', 'pkg3')),
   status text not null default 'trial' check (status in ('trial', 'active', 'expired', 'revoked')),
-  trial_attempts_used integer not null default 0 check (trial_attempts_used >= 0 and trial_attempts_used <= 3),
+  trial_attempts_used integer not null default 0 check (trial_attempts_used >= 0 and trial_attempts_used <= 5),
   starts_at timestamptz,
   expires_at timestamptz,
   payment_ref text,
@@ -42,6 +42,15 @@ create table if not exists public.subscriptions (
 
 alter table public.subscriptions add column if not exists sets_remaining integer not null default 0;
 alter table public.subscriptions add column if not exists sets_total integer not null default 0;
+alter table public.subscriptions add column if not exists last_free_at timestamptz;
+
+-- 5 free tests, then 1 every 24 hours.
+alter table public.subscriptions drop constraint if exists subscriptions_trial_attempts_used_check;
+alter table public.subscriptions add constraint subscriptions_trial_attempts_used_check
+  check (trial_attempts_used >= 0 and trial_attempts_used <= 5);
+alter table public.profiles drop constraint if exists profiles_free_attempts_used_check;
+alter table public.profiles add constraint profiles_free_attempts_used_check
+  check (free_attempts_used >= 0 and free_attempts_used <= 5);
 
 create table if not exists public.payment_ledger (
   id bigint generated always as identity primary key,
@@ -186,7 +195,7 @@ where p.id is null
 on conflict do nothing;
 
 insert into public.subscriptions (user_id, plan, status, trial_attempts_used)
-select u.id, 'trial', 'trial', least(3, greatest(0, coalesce(p.free_attempts_used, 0)))
+select u.id, 'trial', 'trial', least(5, greatest(0, coalesce(p.free_attempts_used, 0)))
 from auth.users u
 left join public.profiles p on p.id = u.id
 left join public.subscriptions s on s.user_id = u.id
@@ -281,7 +290,7 @@ as $$
       select 1 from public.subscriptions s
       where s.user_id = p_uid
         and s.status = 'trial'
-        and s.trial_attempts_used < 3
+        and (s.trial_attempts_used < 5 or s.last_free_at is null or s.last_free_at <= now() - interval '24 hours')
     );
 $$;
 
@@ -557,6 +566,7 @@ declare
   v_sub public.subscriptions%rowtype;
   v_is_paid boolean;
   v_trial_left integer;
+  v_wait integer := 0;
 begin
   if v_uid is null then
     raise exception 'Authentication required';
@@ -568,7 +578,10 @@ begin
 
   select * into v_sub from public.subscriptions where user_id = v_uid;
   v_is_paid := (v_sub.status = 'active' and (v_sub.expires_at is null or v_sub.expires_at > now()));
-  v_trial_left := case when v_sub.status = 'trial' then greatest(0, 3 - v_sub.trial_attempts_used) else 0 end;
+  v_trial_left := case when v_sub.status = 'trial' then greatest(0, 5 - v_sub.trial_attempts_used) else 0 end;
+  if v_sub.status = 'trial' and v_trial_left = 0 and v_sub.last_free_at is not null then
+    v_wait := greatest(0, ceil(extract(epoch from (v_sub.last_free_at + interval '24 hours' - now()))))::integer;
+  end if;
 
   return jsonb_build_object(
     'plan', v_sub.plan,
@@ -578,7 +591,8 @@ begin
     'sets_remaining', v_sub.sets_remaining,
     'sets_total', v_sub.sets_total,
     'is_paid_active', v_is_paid,
-    'can_take_test', (v_is_paid and v_sub.sets_remaining > 0) or v_trial_left > 0,
+    'next_free_in', v_wait,
+    'can_take_test', (v_is_paid and v_sub.sets_remaining > 0) or (v_sub.status = 'trial' and v_wait = 0),
     'starts_at', v_sub.starts_at,
     'expires_at', v_sub.expires_at,
     'payment_ref', v_sub.payment_ref,
@@ -656,6 +670,7 @@ declare
   v_rec record;
   v_pick integer;
   v_correct boolean;
+  v_wait integer := 0;
 begin
   if v_uid is null then
     raise exception 'Authentication required';
@@ -669,7 +684,10 @@ begin
   v_subscription_active := (v_sub.status = 'active' and (v_sub.expires_at is null or v_sub.expires_at > now()));
   v_sets_remaining := coalesce(v_sub.sets_remaining, 0);
   v_is_paid := v_subscription_active and v_sets_remaining > 0;
-  v_trial_left := case when v_sub.status = 'trial' then greatest(0, 3 - v_sub.trial_attempts_used) else 0 end;
+  v_trial_left := case when v_sub.status = 'trial' then greatest(0, 5 - v_sub.trial_attempts_used) else 0 end;
+  if v_sub.status = 'trial' and v_trial_left = 0 and v_sub.last_free_at is not null then
+    v_wait := greatest(0, ceil(extract(epoch from (v_sub.last_free_at + interval '24 hours' - now()))))::integer;
+  end if;
 
   if v_client_sub_id is not null then
     select * into v_existing
@@ -686,6 +704,8 @@ begin
         'skipped', coalesce((v_existing.payload->>'skipped')::integer, 0),
         'source', coalesce(v_existing.payload->>'source', case when v_is_paid then 'paid' else 'trial' end),
         'trial_left', v_trial_left,
+        'next_free_in', v_wait,
+        'can_take_test', (v_subscription_active and v_sets_remaining > 0) or (v_sub.status = 'trial' and v_wait = 0),
         'is_paid_active', v_subscription_active,
         'sets_remaining', v_sets_remaining,
         'sets_total', v_sub.sets_total,
@@ -714,18 +734,20 @@ begin
       set sets_remaining = v_sets_remaining,
           sets_total = v_sub.sets_total
       where id = v_uid;
-  elsif v_sub.status = 'trial' and v_sub.trial_attempts_used < 3 then
+  elsif v_sub.status = 'trial' and v_wait = 0 then
     update public.subscriptions
-      set trial_attempts_used = trial_attempts_used + 1,
+      set trial_attempts_used = least(5, trial_attempts_used + 1),
+          last_free_at = now(),
           updated_at = now()
       where user_id = v_uid
-      returning greatest(0, 3 - trial_attempts_used) into v_trial_left;
+      returning greatest(0, 5 - trial_attempts_used) into v_trial_left;
+    v_wait := case when v_trial_left = 0 then 86400 else 0 end;
     update public.profiles
-      set free_attempts_used = least(3, free_attempts_used + 1)
+      set free_attempts_used = least(5, free_attempts_used + 1)
       where id = v_uid;
     v_source := 'trial';
   else
-    raise exception 'Package set limit reached or subscription inactive';
+    raise exception 'No test available: wait for your next free test or buy a set pack';
   end if;
 
   insert into public.test_attempts (user_id, test_id, score, max_score, payload, client_submission_id)
@@ -820,7 +842,8 @@ begin
     'is_paid_active', v_subscription_active,
     'sets_remaining', v_sets_remaining,
     'sets_total', v_sub.sets_total,
-    'can_take_test', (v_subscription_active and v_sets_remaining > 0) or v_trial_left > 0,
+    'next_free_in', v_wait,
+    'can_take_test', (v_subscription_active and v_sets_remaining > 0) or (v_sub.status = 'trial' and v_wait = 0),
     'deduped', false,
     'review', v_review
   );
