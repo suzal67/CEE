@@ -432,7 +432,7 @@ function showDash() {
     '<div class="panel p-4 mb-2 flex items-center justify-between gap-3 text-sm">' + statusBarHtml(false) + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="showTab(\'plans\')">Packages</button></div>' +
     dashExtras() + '<h2 class="sec">Continue your preparation</h2>';
   TESTS.forEach(function (t) { h += testCard(t, lk); });
-  h += subjectBars(st) + askCard();
+  h += subjectBars(st) + mentorCard() + askCard();
   if (lk) h += paywall(false); else if (!act && user.attempts === 1) h += paywall(true);
   $app.innerHTML = h + navBar('home');
 }
@@ -1313,7 +1313,7 @@ function animIn() {
   revealWatch(); countUp(); markMain();
   if (chosenPlan && document.querySelector('.plan-card')) selPlan(chosenPlan);
 }
-['showDash', 'showPractice', 'showPackages', 'showWhatsApp', 'showProfile', 'showResult', 'showLocked'].forEach(function (nm) {
+['showDash', 'showPractice', 'showPackages', 'showWhatsApp', 'showProfile', 'showResult', 'showLocked', 'showMentor'].forEach(function (nm) {
   var f = window[nm]; if (typeof f !== 'function') return;
   window[nm] = function () { var r = f.apply(this, arguments); animIn(); return r; };
 });
@@ -1385,3 +1385,53 @@ function dashAnimIn(root) {
        window.showDash = function () { var r = f.apply(this, arguments); dashAnimIn(); return r; };
      })();
 */
+
+// ---------- AI mentor: reads the student's own results (server-side) and coaches them ----------
+var MENTOR = { log: [], busy: false };
+var MENTOR_QUICK = [['wrong', 'What am I doing wrong?'], ['right', 'What am I doing right?'], ['improve', 'How can I do better?']];
+function mentorCard() {
+  return '<button class="panel p-5 mt-6 w-full text-left" onclick="showMentor()"><div class="flex items-center gap-3 text-xl font-bold">' + ic('cap', 28) + 'Ask your AI mentor</div>' +
+    '<p class="mu mt-2">See what you are doing right and wrong, and how to improve, based on your own results.</p></button>';
+}
+function showMentor() {
+  stopTimer(); T = null;
+  var saved = (user.marks || []).filter(function (id) { return /^[\w-]{1,30}:\d{1,3}$/.test(id); }).map(function (id) { var it = byId(id); return it ? { id: id, q: it.q } : null; }).filter(Boolean);
+  var h = header() + '<button class="ghost text-sm mb-4" onclick="showDash()">Back to dashboard</button>' +
+    '<h1 class="text-2xl font-bold">Your mentor</h1><p class="mu mb-4">Answers come from your own test results. Pick a question or type your own.</p>' +
+    '<div class="flex flex-wrap gap-2 mb-4">' + MENTOR_QUICK.map(function (q) { return '<button class="chip" onclick="mentorAsk(\'' + q[0] + '\')">' + q[1] + '</button>'; }).join('') + '</div>' +
+    (saved.length ? '<div class="panel p-4 mb-4"><div class="font-semibold mb-1">Your saved questions</div><div class="mu text-xs mb-2">Tap Why? to have a saved question explained.</div>' +
+      saved.slice(0, 8).map(function (s) { return '<div class="flex items-center justify-between gap-3 py-2" style="border-top:1px solid var(--line)"><span class="text-sm">' + esc(String(s.q[1]).slice(0, 70)) + '</span><button class="ghost text-xs shrink-0" onclick="mentorAsk(\'explain\',\'\',\'' + s.id + '\')">Why?</button></div>'; }).join('') + '</div>' : '') +
+    '<div id="mlog" class="mb-4"></div>' +
+    '<form id="mf" class="flex gap-2" novalidate><input id="mtxt" class="inp" maxlength="400" placeholder="Ask your mentor..." autocomplete="off"><button class="btn" type="submit">Send</button></form>';
+  $app.innerHTML = h + navBar('home');
+  document.getElementById('mf').addEventListener('submit', function (e) {
+    e.preventDefault(); var i = document.getElementById('mtxt'), t = i.value.trim();
+    if (t.length < 2) return; i.value = ''; mentorAsk('chat', t);
+  });
+  mentorDraw();
+}
+function mentorDraw() {
+  var el = document.getElementById('mlog'); if (!el) return;
+  var fmt = function (t) { return esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>'); };
+  var h = MENTOR.log.map(function (m) { return '<div class="mb ' + m.r + '">' + fmt(m.t) + '</div>'; }).join('');
+  if (MENTOR.busy) h += '<div class="mb ai"><span class="mdots" aria-label="Mentor is thinking"><i></i><i></i><i></i></span></div>';
+  if (!h) h = '<div class="mu text-sm">No messages yet. Tap one of the questions above to start.</div>';
+  el.innerHTML = h;
+  if (el.lastElementChild && MENTOR.log.length) el.lastElementChild.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+function mentorTags() { var m = user.errTag || {}, o = {}; Object.keys(m).slice(0, 60).forEach(function (k) { o[k] = m[k]; }); return o; }
+function mentorAsk(mode, text, qid) {
+  if (MENTOR.busy) return;
+  if (!sb || !sbUser) { MENTOR.log.push({ r: 'ai', t: 'Please sign in to use the mentor.' }); mentorDraw(); return; }
+  var label = text || (MENTOR_QUICK.filter(function (q) { return q[0] === mode; })[0] || [0, 'Why is this the answer?'])[1];
+  var hist = MENTOR.log.slice(-6).map(function (m) { return { role: m.r === 'me' ? 'user' : 'assistant', content: m.t.slice(0, 300) }; });
+  MENTOR.log.push({ r: 'me', t: label }); MENTOR.log = MENTOR.log.slice(-30);
+  MENTOR.busy = true; mentorDraw();
+  sb.functions.invoke('mentor', { body: { mode: mode, message: text || '', question_id: qid || null, tags: mentorTags(), history: hist } }).then(function (res) {
+    if (res.error) logSupabaseFailure('mentor', res.error);
+    MENTOR.log.push({ r: 'ai', t: (res.data && res.data.text) || 'The mentor could not answer right now. Please try again in a minute.' });
+  }).catch(function (error) {
+    logSupabaseFailure('mentor', error);
+    MENTOR.log.push({ r: 'ai', t: 'Could not reach the mentor. Check your internet and try again.' });
+  }).then(function () { MENTOR.busy = false; mentorDraw(); });
+}
