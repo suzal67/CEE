@@ -217,7 +217,7 @@ h1,h2,h3,.sec,.lg-h,.lg-brand,.text-4xl,.text-3xl,.text-2xl{font-weight:700;lett
 @keyframes lineDown{to{transform:scaleY(1)}}
 @keyframes bub{0%{transform:scale(.5)}60%{transform:scale(1.18)}100%{transform:scale(1);background:var(--ac);color:#1a1204;border-color:var(--ac)}}
 /* ---- play once: after the first run, switch the entrance animations off ---- */
-html.m-off .lg *,html.m-off .lg *::before,html.m-off .lg *::after,html.m-off .vin,html.m-off .avatar,html.m-off .bar>i,
+html.m-off .vin,html.m-off .avatar,html.m-off .bar>i,
 html.m-off .tr-line,html.m-off .tr-area,html.m-off .tr-pt,html.m-off .sheet,html.m-off .sheet-bg,html.m-off #pfwrap>form,
 html.m-off .nav button.on svg,html.m-off .nav button.on::after,html.m-off .opt.s,html.m-off .nudge,html.m-off .dot{animation:none!important}
 html.p-off .pay-in,html.p-off .plan-card,html.p-off .shine::after,html.p-off .qrw,html.p-off .tl li,html.p-off .cbtn{animation:none!important}
