@@ -835,8 +835,7 @@ function subjectBars(st) {
   var h = '<h2 class="sec">Your subject performance</h2><div class="space-y-4">';
   ['Physics', 'Chemistry', 'Biology', 'MAT'].forEach(function (k) {
     var o = st.subj[k], pc = o ? Math.round(o.c / o.n * 100) : 0;
-    var col = !o ? 'var(--line)' : pc >= 70 ? 'var(--ok)' : pc >= 50 ? 'var(--ac)' : 'var(--bad)';
-    h += '<div><div class="flex justify-between text-lg mb-1"><span class="font-semibold">' + k + '</span><span>' + (o ? pc + '%' : '–') + '</span></div><div class="bar"><i style="width:' + pc + '%;background:' + col + '"></i></div></div>';
+    h += '<div><div class="flex justify-between text-lg mb-1"><span class="font-semibold">' + k + '</span><span>' + (o ? pc + '%' : '–') + '</span></div><div class="bar"><i style="width:' + pc + '%"></i></div></div>';
   });
   return h + '</div>' + (st.n ? '' : '<p class="mu text-sm mt-3">Take a mock test to see your subject performance.</p>');
 }
