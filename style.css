@@ -230,3 +230,57 @@ html.p-off .qrw::after,html.p-off .shine::after{display:none}
 
 /* ---- colour pass: mint buttons that set an inline green get the same gradient ---- */
 .btn[style*="--ok"]{background:linear-gradient(180deg,var(--m1),var(--m2))!important}
+
+
+
+
+
+
+
+/* Dashboard animations (extracted from the CEE portal). Only needs your existing
+   classes: .panel, .btn, .ghost, .bar>i, .nav, .nav button.on, .avatar, .nudge, .dot. */
+
+/* 1. Staggered fade-up when the dashboard is drawn (class added by dashboard-anim.js) */
+.vin{animation:vin .45s cubic-bezier(.2,.8,.2,1) backwards}
+@keyframes vin{from{opacity:0;transform:translateY(10px)}}
+
+/* 2. Subject bars grow from the left */
+.bar>i{animation:grow .9s cubic-bezier(.2,.8,.2,1) backwards}
+@keyframes grow{from{width:0}}
+
+/* 3. Smooth hover and press on cards and buttons */
+.panel,.btn,.ghost{transition:transform .18s ease,border-color .18s,background .18s,filter .15s,box-shadow .18s}
+button.panel:hover{transform:translateY(-2px);border-color:var(--ac)}
+button.panel:active,.btn:active,.ghost:active{transform:scale(.98)}
+
+/* 4. Avatar pops in */
+.avatar{animation:popin .5s cubic-bezier(.3,1.5,.5,1) .15s backwards}
+@keyframes popin{from{transform:scale(.6);opacity:0}}
+
+/* 5. Bottom nav: active icon pops and a bar slides in above the tab */
+.nav button{position:relative;transition:color .2s}
+.nav button.on svg{animation:navpop .35s cubic-bezier(.3,1.5,.5,1)}
+@keyframes navpop{from{transform:translateY(4px) scale(.85)}}
+.nav button.on::after{content:"";position:absolute;top:-.35rem;left:50%;margin-left:-14px;width:28px;height:3px;border-radius:0 0 3px 3px;background:var(--ac);animation:tab .3s ease backwards}
+@keyframes tab{from{transform:scaleX(0)}}
+
+/* 6. Reminder banner slides in, its dot pulses */
+.nudge{animation:payIn .5s ease both}
+@keyframes payIn{from{opacity:0;transform:translateY(24px) scale(.97)}to{opacity:1;transform:none}}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--ac);display:inline-block;margin-right:.5rem;animation:ping 1.4s ease-out infinite}
+@keyframes ping{0%{box-shadow:0 0 0 0 rgba(242,169,59,.7)}100%{box-shadow:0 0 0 12px rgba(242,169,59,0)}}
+
+/* 7. Button shine sweep (add class "shine" to a .btn) */
+.shine{position:relative;overflow:hidden}
+.shine::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,rgba(255,244,214,.5) 50%,transparent 70%);transform:translateX(-120%);animation:shine 1.4s ease-in-out 1.1s 1}
+@keyframes shine{to{transform:translateX(120%)}}
+
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
+
+
+
+
+
+
+
+
