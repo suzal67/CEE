@@ -19,7 +19,7 @@
      * Handlers are global functions called from inline onclick="...".
      * Colours live in the CSS :root tokens. Do not hardcode new colours.
      * User data model (localStorage "cee_users"[email]):
-       { name,email,phone,district,target,year, attempts(free, max 3 per device),
+       { name,email,phone,district,target,year, attempts(free, max 5 per device),
          plan(id of last pack), sets(remaining), setsTotal, marks[], streak{last,count},
          history[{id,date,testId,score,max,right,wrong,skipped,answers[],source,freeLeft,setsLeft}] }
      * Deduction happens on SUBMIT (submitTest): free attempts first, then sets.
@@ -56,7 +56,7 @@ var PLANS = [
 var TESTS = [
   { id: 't1', name: 'Full CEE Mock Test #1', mins: 20, qs: [] }
 ];
-var entitlement = { plan: 'trial', status: 'trial', trial_attempts_used: 0, trial_left: 3, is_paid_active: false, can_take_test: true, expires_at: null };
+var entitlement = { plan: 'trial', status: 'trial', trial_attempts_used: 0, trial_left: 5, next_free_in: 0, is_paid_active: false, can_take_test: true, expires_at: null };
 var paidRank = { eligible: false, rank: null, total: 0, avg_pct: null };
 
 // ---------- state ----------
@@ -77,8 +77,19 @@ function syncAttempts() {
   }
   if (!PLANS.some(function (p) { return p.id === user.plan; })) user.plan = 'trial';
   var used = store.get('cee_free_used') || 0;
-  user.attempts = Math.max(0, Math.min(3, 3 - used));
+  user.attempts = Math.max(0, Math.min(5, 5 - used));
 }
+var nextFreeAt = 0; // when the daily free test unlocks, from the server's remaining seconds
+function setNextFree(secs) { nextFreeAt = secs > 0 ? Date.now() + secs * 1000 : 0; }
+function fmtHMS(ms) { var s = Math.max(0, Math.ceil(ms / 1000)); return [s / 3600, s / 60 % 60, s % 60].map(function (n) { return String(Math.floor(n)).padStart(2, '0'); }).join(':'); }
+function cdHtml() { return '<b class="cd tabular-nums">' + fmtHMS(nextFreeAt - Date.now()) + '</b>'; }
+setInterval(function () {
+  if (!nextFreeAt || !sbUser) return;
+  var els = document.querySelectorAll('.cd');
+  if (Date.now() < nextFreeAt) { Array.prototype.forEach.call(els, function (e) { e.textContent = fmtHMS(nextFreeAt - Date.now()); }); return; }
+  nextFreeAt = 0;
+  refreshEntitlement(els.length && !T ? 'home' : 'quiet');
+}, 1000);
 function saveUser() { users[user.email] = user; store.set('cee_users', users); }
 function isPaidActive() { return !!(entitlement && entitlement.is_paid_active); }
 function planActive(u) { return isPaidActive() || (u && (u.sets || 0) > 0); }
@@ -229,7 +240,7 @@ function applySupabaseSession(session) {
   var email = session.user.email.toLowerCase();
   var meta = session.user.user_metadata || {};
   var displayName = meta.full_name || meta.name || email.split('@')[0];
-  user = users[email] || { name: displayName, email: email, plan: null, sets: 0, setsTotal: 0, attempts: 3, history: [] };
+  user = users[email] || { name: displayName, email: email, plan: null, sets: 0, setsTotal: 0, attempts: 5, history: [] };
   if (!user.name && displayName) user.name = displayName;
   store.set('cee_cur', email);
   var hydration = syncProfileFromSupabase().then(function () {
@@ -270,6 +281,7 @@ function refreshEntitlement(rerender) {
     entitlement = supabaseResult(res, 'get_my_entitlement');
     if (!entitlement) throw new Error('get_my_entitlement returned no data');
     sbProfileSynced = true;
+    setNextFree(entitlement.next_free_in);
     user.plan = entitlement.plan || 'trial';
     user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
     saveUser();
@@ -340,7 +352,7 @@ function logout() {
   }
   else showLogin();
 }
-function resetDemo() { store.set('cee_free_used', 0); user.plan = null; user.sets = 0; user.setsTotal = 0; user.attempts = 3; user.history = []; saveUser(); window.showDash(); }
+function resetDemo() { store.set('cee_free_used', 0); user.plan = null; user.sets = 0; user.setsTotal = 0; user.attempts = 5; user.history = []; saveUser(); window.showDash(); }
 
 // ---------- views ----------
 function showLogin() {
@@ -358,11 +370,21 @@ function showLogin() {
     '<h1 class="lg-h"><span class="ln"><span style="--d:.05s">Sit the CEE</span></span><span class="ln"><span style="--d:.18s">before the</span></span><span class="ln"><span style="--d:.31s">real CEE.</span></span></h1>' +
     '<p class="lg-p fade" style="--d:.5s">Full timed mock tests in Physics, Chemistry, Biology and MAT, with negative marking like the real exam and every answer explained.</p>' +
     '<div class="sheet2 fade" style="--d:.7s" aria-hidden="true">' + sheet +
-    '<div class="sh-t" style="--d:5s"><span>Your score</span><div><b>1.75</b> <small>out of 4</small></div></div></div>' +
+    '<div class="sh-t" style="--d:.7s"><span>Your score</span><div><b id="lscore">1.75</b> <small>out of 4</small></div></div></div>' +
     '<div class="cta mt-auto fade" style="--d:.9s">' +
-    '<button id="gbtn" class="gbtn" type="button" onclick="googleSignIn()"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.600 0 6.500 5.400 2.600 13.200l7.900 6.100C12.400 13.600 17.700 9.500 24 9.500z"/><path fill="#4285F4" d="M46.500 24.500c0-1.600-.1-3.100-.4-4.500H24v9h12.700c-.6 3-2.300 5.500-4.800 7.200l7.600 5.900c4.400-4.100 7-10.100 7-17.600z"/><path fill="#FBBC05" d="M10.500 28.700A14.500 14.500 0 0 1 9.500 24c0-1.600.3-3.200.8-4.700l-7.900-6.100A24 24 0 0 0 0 24c0 3.900.9 7.500 2.600 10.800l7.900-6.100z"/><path fill="#34A853" d="M24 48c6.500 0 11.900-2.100 15.900-5.800l-7.600-5.900c-2.100 1.400-4.900 2.300-8.300 2.300-6.300 0-11.600-4.100-13.500-9.800l-7.900 6.100C6.500 42.600 14.600 48 24 48z"/></svg><div><span>Continue with Google</span><small>Get 3 free test attempts</small></div></button>' +
+    '<button id="gbtn" class="gbtn" type="button" onclick="googleSignIn()"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.600 0 6.500 5.400 2.600 13.200l7.900 6.100C12.400 13.600 17.700 9.500 24 9.500z"/><path fill="#4285F4" d="M46.500 24.500c0-1.600-.1-3.100-.4-4.500H24v9h12.700c-.6 3-2.300 5.500-4.800 7.200l7.600 5.900c4.400-4.100 7-10.100 7-17.600z"/><path fill="#FBBC05" d="M10.500 28.700A14.500 14.500 0 0 1 9.500 24c0-1.600.3-3.200.8-4.700l-7.900-6.100A24 24 0 0 0 0 24c0 3.900.9 7.500 2.600 10.800l7.900-6.100z"/><path fill="#34A853" d="M24 48c6.500 0 11.900-2.100 15.900-5.800l-7.600-5.900c-2.100 1.400-4.900 2.300-8.300 2.300-6.300 0-11.600-4.100-13.500-9.800l-7.900 6.100C6.500 42.600 14.600 48 24 48z"/></svg><div><span>Continue with Google</span><small>5 free tests, then 1 every 24 hours</small></div></button>' +
     '<p id="lerr" class="text-sm mt-3" style="color:var(--bad)" role="alert"></p>' +
-    '<p class="mu mt-3 text-center" style="font-size:.85rem">Free attempts are for new accounts. No payment needed.</p></div></div>';
+    '<p class="mu mt-3 text-center" style="font-size:.85rem">New accounts get 5 free tests, then 1 free test every 24 hours.</p></div></div>';
+  runScore();
+}
+// Running score on the login answer sheet, timed to each mark appearing.
+function runScore() {
+  var el = document.getElementById('lscore');
+  if (!el || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches)) return;
+  el.textContent = '0.00';
+  [[1500, '1.00'], [2400, '0.75'], [4200, '1.75']].forEach(function (s) {
+    setTimeout(function () { el.textContent = s[1]; }, s[0]);
+  });
 }
 
 function header() {
@@ -381,7 +403,9 @@ function statusBarHtml(showBalance) {
     var balance = Number(entitlement.sets_remaining || 0) + ' of ' + Number(entitlement.sets_total || 0) + ' sets left';
     return '<span><span class="mu">Plan</span> <b style="color:var(--ok)">Active</b> · ' + esc(planLabel(user)) + (showBalance ? ' · ' + balance : '') + '<span class="mu text-xs">' + esc(exp) + '</span></span>';
   }
-  return '<span><span class="mu">Trial left</span> <b>' + user.attempts + '</b> of 3</span>';
+  if (user.attempts > 0) return '<span><span class="mu">Free tests left</span> <b>' + user.attempts + '</b> of 5</span>';
+  if (nextFreeAt) return '<span><span class="mu">Next free test in</span> ' + cdHtml() + '</span>';
+  return '<span><b style="color:var(--ok)">Daily free test ready</b></span>';
 }
 
 function showDash() {
@@ -418,8 +442,8 @@ function qrSvg() {
 
 function paywall(soft) {
   var h = '<section id="paywall" class="panel pay-in p-5 mb-8" style="border-color:var(--ac)">' +
-    '<h2 class="text-xl font-semibold"><span class="dot"></span>' + (soft ? '2 of 3 free attempts used. Pay now to keep practising' : 'You have used all free attempts. Pay to continue') + '</h2>' +
-    '<p class="mu mt-1 mb-5">' + (soft ? 'You have 1 free attempt left. Buy a set pack now so you can keep practising when it runs out.' : 'Choose a set pack. Each submitted test uses 1 set.') + '</p><div class="grid gap-4 mb-6">';
+    '<h2 class="text-xl font-semibold"><span class="dot"></span>' + (soft ? '4 of 5 free tests used' : nextFreeAt ? 'Next free test in ' + cdHtml() : 'Your package sets are not available') + '</h2>' +
+    '<p class="mu mt-1 mb-5">' + (soft ? 'After your last free test you get 1 free test every 24 hours. Buy a set pack to practise without waiting.' : nextFreeAt ? 'Wait for the timer, or buy a set pack to practise now. Each submitted test uses 1 set.' : 'Choose a set pack. Each submitted test uses 1 set.') + '</p><div class="grid gap-4 mb-6">';
   PLANS.forEach(function (p) {
     h += '<div class="panel plan-card p-4" data-id="' + p.id + '" onclick="selPlan(\'' + p.id + '\')" style="background:var(--panel2)"><i class="tick" aria-hidden="true"></i>' + (p.id === '180' ? '<span class="badge">Most popular</span>' : '') + '<div class="font-semibold">' + p.name + '</div>' +
       '<div class="price text-3xl font-bold my-2">Rs <span data-count="' + p.price + '">' + p.price.toLocaleString('en-US') + '</span></div>' +
@@ -544,8 +568,8 @@ function showAllHistory() {
   var b = document.getElementById('hmore'); if (b) b.remove();
 }
 
-function deductTxt(x) { return x.source === 'paid' ? '1 package set' : x.source === 'trial' ? '1 trial attempt' : x.source === 'sample' ? 'Sample' : x.source === 'set' ? '1 set' : x.source === 'free' ? '1 free attempt' : 'None'; }
-function balTxt(x) { return x.source === 'paid' ? x.setsLeft + ' sets' : x.setsLeft == null ? '-' : x.freeLeft + ' free, ' + x.setsLeft + ' sets'; }
+function deductTxt(x) { return x.source === 'paid' ? '1 package set' : x.source === 'trial' ? '1 free test' : x.source === 'sample' ? 'Sample' : x.source === 'set' ? '1 set' : x.source === 'free' ? '1 free attempt' : 'None'; }
+function balTxt(x) { return x.source === 'paid' ? x.setsLeft + ' sets' : x.source === 'trial' ? x.freeLeft + ' free tests left' : x.setsLeft == null ? '-' : x.freeLeft + ' free, ' + x.setsLeft + ' sets'; }
 
 // ---------- test ----------
 // Entry point from "Start Mock Test": shows the pre-test sheet. beginTest() starts the clock.
@@ -674,10 +698,11 @@ function submitTest(auto) {
         entitlement.sets_remaining = Number(d.sets_remaining || 0);
         entitlement.sets_total = Number(d.sets_total || 0);
         entitlement.trial_left = d.trial_left;
-        entitlement.trial_attempts_used = 3 - d.trial_left;
+        entitlement.trial_attempts_used = 5 - d.trial_left;
+        setNextFree(d.next_free_in);
         user.sets = entitlement.sets_remaining;
         user.setsTotal = entitlement.sets_total;
-        entitlement.can_take_test = !!((d.is_paid_active && d.sets_remaining > 0) || d.trial_left > 0);
+        entitlement.can_take_test = !!d.can_take_test;
         user.attempts = d.is_paid_active ? 0 : d.trial_left;
         user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
         window.showResult(entry.id);
@@ -761,7 +786,7 @@ function loadSample() {
 // ---------- result & review ----------
 function payNudge() {
   if (planActive(user) || user.attempts > 1) return '';
-  var msg = user.attempts === 1 ? '2 of 3 free attempts used. Buy a set pack to continue.' : 'All free attempts used. Pay to continue.';
+  var msg = user.attempts === 1 ? '4 of 5 free tests used.' : nextFreeAt ? 'Next free test in ' + cdHtml() : 'Your daily free test is ready.';
   return '<div class="nudge mb-4"><span><span class="dot"></span>' + msg + '</span><button class="btn shine" onclick="goPay()">See plans</button></div>';
 }
 function goPay() { showDash(); var el = document.getElementById('paywall'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
@@ -824,12 +849,12 @@ function statCard(icon, val, label) { return '<div class="panel p-4"><div class=
 function testCard(t, lk) {
   var cost = isPaidActive()
     ? (Number(entitlement.sets_remaining || 0) > 0 ? 'Uses 1 package set when submitted' : 'Package sets used; renew to continue')
-    : 'Uses 1 trial attempt when submitted';
+    : user.attempts > 0 ? 'Uses 1 free test when submitted' : 'Uses today\u2019s free test when submitted';
   return '<div class="panel p-5 mb-3"><div class="text-xl font-bold">' + t.name + '</div>' +
     '<div class="mu text-sm mt-2">Timed examination · Negative marking · Performance report</div>' +
     '<div class="mu text-sm">' + t.qs.length + ' questions · ' + t.mins + ' minutes</div>' +
     '<div class="my-3"><span class="pill' + (lk ? ' lock">Locked' : '">Available') + '</span></div>' +
-    (lk ? '<button class="btn w-full" disabled>Choose a pack to unlock</button>'
+    (lk ? '<button class="btn w-full" disabled>' + (nextFreeAt ? 'Unlocks in&nbsp;' + cdHtml() : 'Choose a pack to unlock') + '</button>'
         : '<button class="btn w-full" onclick="startTest(\'' + t.id + '\')">Start Mock Test →</button><div class="mu text-xs mt-2 text-center">' + cost + '</div>') + '</div>';
 }
 function subjectBars(st) {
@@ -853,14 +878,14 @@ function rankTxt(st) {
 }
 function footerLinks() {
   var h = '';
-  if (/[?&]dev\b/.test(location.search)) h += '<div class="mt-4 text-center"><button class="ghost text-sm" onclick="resetDemo()">Dev: reset demo (3 attempts, no sets, clear history)</button></div>';
+  if (/[?&]dev\b/.test(location.search)) h += '<div class="mt-4 text-center"><button class="ghost text-sm" onclick="resetDemo()">Dev: reset demo (5 attempts, no sets, clear history)</button></div>';
   return h;
 }
 
 // When free attempts and sets are both 0, every feature except Home, history and profile is locked.
 function showLocked(tab, title) {
   stopTimer(); T = null;
-  $app.innerHTML = header() + '<h1 class="text-2xl font-bold">' + title + '</h1><p class="mu mb-4">Your 3 free attempts are used. Buy a set pack to unlock everything.</p>' + paywall(false) + navBar(tab);
+  $app.innerHTML = header() + '<h1 class="text-2xl font-bold">' + title + '</h1><p class="mu mb-4">' + (nextFreeAt ? 'This unlocks with your next free test, or buy a set pack now.' : 'Buy a set pack to unlock everything.') + '</p>' + paywall(false) + navBar(tab);
   var pf = document.getElementById('payf'); if (pf) pf.addEventListener('submit', sendPay);
 }
 
@@ -1257,7 +1282,7 @@ function showProfile(saved) {
     '<div class="flex justify-between"><span class="mu">Status</span><span style="color:' + (isPaidActive() ? 'var(--ok)' : 'var(--ac)') + '">' + esc((entitlement && entitlement.status) || 'trial') + '</span></div>' +
     (isPaidActive()
       ? '<div class="flex justify-between"><span class="mu">Sets remaining</span><span>' + Number(entitlement.sets_remaining || 0) + ' of ' + Number(entitlement.sets_total || 0) + '</span></div><div class="flex justify-between"><span class="mu">Expires</span><span>' + (entitlement.expires_at ? fmtDate(entitlement.expires_at) : 'No expiry') + '</span></div>'
-      : '<div class="flex justify-between"><span class="mu">Trial attempts</span><span>' + (entitlement.trial_attempts_used || 0) + ' of 3 used (' + Math.max(0, entitlement.trial_left != null ? entitlement.trial_left : 3) + ' left)</span></div>') +
+      : '<div class="flex justify-between"><span class="mu">Free tests</span><span>' + (user.attempts > 0 ? user.attempts + ' of 5 left' : nextFreeAt ? 'Next in ' + cdHtml() : 'Daily test ready') + '</span></div>') +
     '<button class="ghost w-full mt-3 text-sm" onclick="refreshEntitlement(\'me\')">Refresh status</button></div></div>' +
     '<div class="space-y-5"><div id="pfwrap" class="panel"' + (saved ? '' : ' hidden') + '><form id="pf" class="p-5 space-y-4" novalidate><h2 class="text-lg font-semibold">Edit profile</h2>' +
     '<div class="grid sm:grid-cols-2 gap-4">' +
