@@ -1353,3 +1353,35 @@ function readAuthError() {
   }
   showLogin();
 })();
+
+
+
+
+
+
+
+
+/* Dashboard enter animation (extracted from the CEE portal).
+   Call dashAnimIn() right after you set the dashboard's innerHTML.
+   It gives each top-level block a staggered fade-up (60ms apart, max 360ms). */
+function dashAnimIn(root) {
+  var app = root || document.getElementById('app');
+  if (!app) return;
+  var n = 0;
+  Array.prototype.forEach.call(app.children, function (el) {
+    if (el.classList.contains('nav') || el.classList.contains('sheet-bg')) return; // keep nav and popups still
+    el.classList.remove('vin'); void el.offsetWidth;                                // lets it replay on re-render
+    el.classList.add('vin');
+    el.style.animationDelay = Math.min(n++ * 60, 360) + 'ms';
+  });
+}
+
+/* Usage A: call it at the end of your dashboard function:
+     function showDash() { ...; $app.innerHTML = html + navBar('home'); dashAnimIn(); }
+
+   Usage B (no edits to showDash): wrap it once at startup:
+     (function () {
+       var f = window.showDash;
+       window.showDash = function () { var r = f.apply(this, arguments); dashAnimIn(); return r; };
+     })();
+*/
