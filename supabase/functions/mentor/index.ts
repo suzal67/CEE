@@ -1,5 +1,5 @@
 // Supabase Edge Function: "mentor"  (deploy with verify_jwt = true)
-// Secret needed: ANTHROPIC_API_KEY.  SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided automatically.
+// Secrets needed: GEMINI_API_KEY (from aistudio.google.com). Optional: GEMINI_MODEL.  SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided automatically.
 // The service-role client is used ONLY to read question text/subjects for question ids found in the student's own reviews.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -10,7 +10,7 @@ const CORS = {
 const json = (b: unknown, s = 200) =>
   new Response(JSON.stringify(b), { status: s, headers: { ...CORS, "Content-Type": "application/json" } });
 
-const MODEL = "claude-haiku-5-5";
+const MODEL = Deno.env.get("GEMINI_MODEL") ?? "gemini-3.5-flash-lite"; // change via the GEMINI_MODEL secret if Google renames it
 const SYSTEM = `You are the study mentor for a Nepal CEE (medical entrance exam) mock-test portal. Subjects: Physics, Chemistry, Biology, MAT. Scoring: +1 right, -0.25 wrong, 0 skipped.
 Rules:
 - Use ONLY the numbers and facts inside <student_data> and <question>. Never invent scores, topics or questions. If data is missing, say so.
@@ -123,14 +123,18 @@ Deno.serve(async (req) => {
       (context ? `<student_data>\n${context}\n</student_data>\n\n` : "") +
       (mode === "explain" ? `<question>\n${question}\n</question>\n` : mode === "chat" ? `Earlier chat:\n${hist || "none"}\n\n<question>\n${question}\n</question>\n` : "");
 
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(MODEL)}:generateContent`, {
       method: "POST",
-      headers: { "x-api-key": Deno.env.get("ANTHROPIC_API_KEY")!, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-      body: JSON.stringify({ model: MODEL, max_tokens: 600, system: SYSTEM, messages: [{ role: "user", content: prompt }] }),
+      headers: { "x-goog-api-key": Deno.env.get("GEMINI_API_KEY")!, "content-type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM }] },
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { maxOutputTokens: 700, temperature: 0.4 },
+      }),
     });
-    if (!r.ok) { console.error("anthropic", r.status, await r.text()); return json({ text: "The mentor is busy right now. Please try again in a minute." }); }
+    if (!r.ok) { console.error("gemini", r.status, await r.text()); return json({ text: "The mentor is busy right now. Please try again in a minute." }); }
     const out = await r.json();
-    const text = (out.content ?? []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n").trim();
+    const text = (out.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("\n").trim();
     return json({ text: text || "I could not write an answer. Please try again." });
   } catch (e) {
     console.error("mentor", e);
