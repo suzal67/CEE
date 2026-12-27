@@ -389,7 +389,9 @@ create policy "payment_ledger_select_own_or_admin" on public.payment_ledger
 -- test_attempts: own rows; INSERT/UPDATE require active sub or remaining trial
 alter table public.test_attempts enable row level security;
 revoke all on public.test_attempts from anon;
-grant select, insert, update, delete on public.test_attempts to authenticated;
+-- Only submit_and_score_test writes scores.
+revoke insert, update, delete, truncate on public.test_attempts from authenticated;
+grant select on public.test_attempts to authenticated;
 
 drop policy if exists "test_attempts_select_own" on public.test_attempts;
 create policy "test_attempts_select_own" on public.test_attempts
@@ -427,7 +429,9 @@ create policy "test_attempts_delete_own" on public.test_attempts
 -- question_attempts: own rows; INSERT/UPDATE require active sub or remaining trial
 alter table public.question_attempts enable row level security;
 revoke all on public.question_attempts from anon;
-grant select, insert, update, delete on public.question_attempts to authenticated;
+-- Only submit_and_score_test writes scores.
+revoke insert, update, delete, truncate on public.question_attempts from authenticated;
+grant select on public.question_attempts to authenticated;
 
 drop policy if exists "question_attempts_select_own" on public.question_attempts;
 create policy "question_attempts_select_own" on public.question_attempts
@@ -498,7 +502,7 @@ create policy "saved_questions_delete_own" on public.saved_questions
 alter table public.mcq_questions enable row level security;
 revoke all on public.mcq_questions from anon;
 revoke insert, update, delete, truncate on public.mcq_questions from authenticated;
-grant select on public.mcq_questions to authenticated;
+revoke select on public.mcq_questions from authenticated; -- read through get_mcq_set only
 
 drop policy if exists "mcq_questions_select_auth" on public.mcq_questions;
 create policy "mcq_questions_select_auth" on public.mcq_questions
@@ -510,45 +514,10 @@ alter table public.mcq_answers enable row level security;
 revoke all on public.mcq_answers from public, anon, authenticated;
 
 -- ============================================================
--- 5. SEED MCQ SET t1 (questions separated from answers)
+-- 5. QUESTIONS AND ANSWERS
 -- ============================================================
-
-insert into public.mcq_questions (id, set_code, prompt, options, subject, sort_order) values
-  ('t1:0',  't1', 'The dimensional formula of angular momentum is', '["ML²T⁻¹","MLT⁻¹","ML²T⁻²","MLT⁻²"]'::jsonb, 'Physics', 0),
-  ('t1:1',  't1', 'A ball is thrown straight up at 20 m/s (g = 10 m/s²). Its maximum height is', '["10 m","20 m","40 m","5 m"]'::jsonb, 'Physics', 1),
-  ('t1:2',  't1', 'Which mirror is used as a rear-view mirror in vehicles?', '["Plane","Concave","Convex","Cylindrical"]'::jsonb, 'Physics', 2),
-  ('t1:3',  't1', 'The atomic number of sodium is', '["9","10","12","11"]'::jsonb, 'Chemistry', 3),
-  ('t1:4',  't1', 'The pH of 0.01 M HCl solution is', '["1","2","12","7"]'::jsonb, 'Chemistry', 4),
-  ('t1:5',  't1', 'The hybridization of carbon in ethene (C₂H₄) is', '["sp","sp³","sp²","sp³d"]'::jsonb, 'Chemistry', 5),
-  ('t1:6',  't1', 'Which organelle is called the powerhouse of the cell?', '["Mitochondria","Ribosome","Golgi body","Lysosome"]'::jsonb, 'Biology', 6),
-  ('t1:7',  't1', 'Which blood group is the universal donor?', '["AB+","O−","A+","B−"]'::jsonb, 'Biology', 7),
-  ('t1:8',  't1', 'Which enzyme unwinds the DNA double helix during replication?', '["Ligase","Polymerase","Helicase","Primase"]'::jsonb, 'Biology', 8),
-  ('t1:9',  't1', 'Find the next number: 2, 6, 12, 20, ?', '["28","30","32","26"]'::jsonb, 'MAT', 9),
-  ('t1:10', 't1', 'Odd one out: Apple, Mango, Potato, Banana', '["Apple","Mango","Banana","Potato"]'::jsonb, 'MAT', 10),
-  ('t1:11', 't1', 'If CAT = 24 using A=1, B=2 … then DOG = ?', '["26","24","28","22"]'::jsonb, 'MAT', 11)
-on conflict (id) do update set
-  set_code = excluded.set_code,
-  prompt = excluded.prompt,
-  options = excluded.options,
-  subject = excluded.subject,
-  sort_order = excluded.sort_order;
-
-insert into public.mcq_answers (question_id, correct_option, explanation) values
-  ('t1:0',  0, 'L = r × p = m·v·r, so [M][LT⁻¹][L] = ML²T⁻¹.'),
-  ('t1:1',  1, 'H = u²/2g = 400/20 = 20 m.'),
-  ('t1:2',  2, 'A convex mirror gives an erect, diminished image and a wide field of view.'),
-  ('t1:3',  3, 'Sodium (Na) has 11 protons, so its atomic number is 11.'),
-  ('t1:4',  1, 'HCl is a strong acid: [H⁺] = 10⁻² M, so pH = 2.'),
-  ('t1:5',  2, 'Each carbon forms three sigma bonds and one pi bond, which means sp² hybridization.'),
-  ('t1:6',  0, 'Mitochondria produce most of the cell’s ATP by aerobic respiration.'),
-  ('t1:7',  1, 'O-negative red cells carry no A, B or Rh antigens, so they are safe for almost everyone.'),
-  ('t1:8',  2, 'Helicase breaks hydrogen bonds between base pairs and opens the replication fork.'),
-  ('t1:9',  1, 'Differences are 4, 6, 8, so the next is +10: 20 + 10 = 30.'),
-  ('t1:10', 3, 'Potato is a vegetable (tuber); the others are fruits.'),
-  ('t1:11', 0, 'D + O + G = 4 + 15 + 7 = 26.')
-on conflict (question_id) do update set
-  correct_option = excluded.correct_option,
-  explanation = excluded.explanation;
+-- Do not commit questions or answer keys: this repository is public.
+-- Add them in the Supabase SQL editor or table editor.
 
 -- ============================================================
 -- 6. SERVER RPCs
@@ -605,12 +574,12 @@ revoke execute on function public.get_my_entitlement() from public, anon;
 grant execute on function public.get_my_entitlement() to authenticated;
 
 -- 6b. Fetch MCQs without answer keys
-create or replace function public.get_mcq_set(p_set_code text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = ''
-as $$
+CREATE OR REPLACE FUNCTION public.get_mcq_set(p_set_code text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare
   v_uid uuid := (select auth.uid());
   v_rows jsonb;
@@ -619,22 +588,27 @@ begin
     raise exception 'Authentication required';
   end if;
 
-  select coalesce(jsonb_agg(
-    jsonb_build_object(
-      'id', q.id,
-      'set_code', q.set_code,
-      'prompt', q.prompt,
-      'options', q.options,
-      'subject', q.subject
-    ) order by q.sort_order
-  ), '[]'::jsonb)
+  if not (
+    exists (select 1 from public.profiles p where p.id = v_uid and p.is_admin)
+    or exists (select 1 from public.test_attempts t where t.user_id = v_uid and t.test_id = p_set_code)
+    or exists (select 1 from public.subscriptions s where s.user_id = v_uid and (
+      (s.status = 'active' and (s.expires_at is null or s.expires_at > now()) and s.sets_remaining > 0)
+      or (s.status = 'trial' and (s.trial_attempts_used < 5 or s.last_free_at is null
+          or s.last_free_at <= now() - interval '24 hours'))))
+  ) then
+    raise exception 'No test available: wait for your next free test or buy a set pack';
+  end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+      'id', q.id, 'set_code', q.set_code, 'prompt', q.prompt,
+      'options', q.options, 'subject', q.subject) order by q.sort_order), '[]'::jsonb)
   into v_rows
   from public.mcq_questions q
   where q.set_code = p_set_code;
 
   return v_rows;
 end;
-$$;
+$function$;
 
 revoke execute on function public.get_mcq_set(text) from public, anon;
 grant execute on function public.get_mcq_set(text) to authenticated;
@@ -853,47 +827,36 @@ $$;
 revoke execute on function public.submit_and_score_test(text, jsonb, jsonb) from public, anon;
 grant execute on function public.submit_and_score_test(text, jsonb, jsonb) to authenticated;
 
--- 6d. Paid leaderboard sums test points and non-test tracking metrics once each.
+-- 6d. Paid leaderboard: first attempt at each set only.
 create or replace view public.v_paid_leaderboard as
-with paid_users as (
-  select s.user_id
-  from public.subscriptions s
-  where s.status = 'active' and (s.expires_at is null or s.expires_at > now())
-), test_agg as (
-  select ta.user_id,
-         coalesce(sum(greatest(0::numeric, ta.score)), 0)::numeric(12,2) as test_score_sum,
-         coalesce(avg(greatest(0::numeric, ta.score) / nullif(ta.max_score, 0) * 100.0), 0)::numeric(6,2) as avg_pct,
-         count(*)::integer as test_count
-  from public.test_attempts ta
-  join paid_users pu on pu.user_id = ta.user_id
-  group by ta.user_id
-), tracked_agg as (
-  select uti.user_id,
-         coalesce(sum(uti.metric_value), 0)::numeric(12,2) as tracked_metric_sum,
-         count(*)::integer as tracked_count
-  from public.user_tracked_items uti
-  join paid_users pu on pu.user_id = uti.user_id
-  where uti.source_type <> 'test_attempt'
-    and uti.status in ('completed','answered','saved','verified')
-  group by uti.user_id
-), combined as (
-  select pu.user_id,
-         coalesce(ta.test_score_sum, 0)::numeric(12,2) as test_score_sum,
-         coalesce(tr.tracked_metric_sum, 0)::numeric(12,2) as tracked_metric_sum,
-         (coalesce(ta.test_score_sum, 0) + coalesce(tr.tracked_metric_sum, 0))::numeric(12,2) as total_score,
-         coalesce(ta.avg_pct, 0)::numeric(6,2) as avg_pct,
-         coalesce(ta.test_count, 0) + coalesce(tr.tracked_count, 0) as entry_count
-  from paid_users pu
-  left join test_agg ta on ta.user_id = pu.user_id
-  left join tracked_agg tr on tr.user_id = pu.user_id
-  where coalesce(ta.test_count, 0) + coalesce(tr.tracked_count, 0) > 0
-)
-select user_id, total_score, test_score_sum, tracked_metric_sum, avg_pct, entry_count,
-       row_number() over (
-         order by total_score desc, test_score_sum desc, avg_pct desc, entry_count desc, user_id asc
-       )::integer as rnk,
-       count(*) over ()::integer as total_users
-from combined;
+WITH paid_users AS (
+         SELECT s.user_id
+           FROM subscriptions s
+          WHERE ((s.status = 'active'::text) AND ((s.expires_at IS NULL) OR (s.expires_at > now())))
+        ), first_attempts AS (
+         SELECT DISTINCT ON (ta.user_id, ta.test_id) ta.user_id,
+            ta.score,
+            ta.max_score
+           FROM (test_attempts ta
+             JOIN paid_users pu ON ((pu.user_id = ta.user_id)))
+          ORDER BY ta.user_id, ta.test_id, ta.created_at, ta.id
+        ), agg AS (
+         SELECT first_attempts.user_id,
+            (COALESCE(sum(GREATEST((0)::numeric, first_attempts.score)), (0)::numeric))::numeric(12,2) AS test_score_sum,
+            (COALESCE(avg(((GREATEST((0)::numeric, first_attempts.score) / NULLIF(first_attempts.max_score, (0)::numeric)) * 100.0)), (0)::numeric))::numeric(6,2) AS avg_pct,
+            (count(*))::integer AS entry_count
+           FROM first_attempts
+          GROUP BY first_attempts.user_id
+        )
+ SELECT user_id,
+    test_score_sum AS total_score,
+    test_score_sum,
+    (0)::numeric(12,2) AS tracked_metric_sum,
+    avg_pct,
+    entry_count,
+    (row_number() OVER (ORDER BY test_score_sum DESC, avg_pct DESC, entry_count DESC, user_id))::integer AS rnk,
+    (count(*) OVER ())::integer AS total_users
+   FROM agg;
 
 revoke all on public.v_paid_leaderboard from public, anon, authenticated;
 
@@ -954,19 +917,12 @@ revoke execute on function public.get_my_leaderboard_rank() from public, anon;
 grant execute on function public.get_my_leaderboard_rank() to authenticated;
 
 -- 6e. Strict admin manual unlock by email/user_id + payment_ledger insert
-create or replace function public.admin_unlock_subscription(
-  p_email text default null,
-  p_user_id uuid default null,
-  p_package_code text default 'pkg1',
-  p_amount numeric default 0,
-  p_payment_ref text default '',
-  p_days integer default 365
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = ''
-as $$
+CREATE OR REPLACE FUNCTION public.admin_unlock_subscription(p_email text DEFAULT NULL::text, p_user_id uuid DEFAULT NULL::uuid, p_package_code text DEFAULT 'pkg1'::text, p_amount numeric DEFAULT 0, p_payment_ref text DEFAULT ''::text, p_days integer DEFAULT 365)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
 declare
   v_caller uuid := (select auth.uid());
   v_is_admin boolean := false;
@@ -974,88 +930,195 @@ declare
   v_target_email text;
   v_expires timestamptz;
   v_sets integer;
+  v_package_amount numeric(10,2);
+  v_ledger_amount numeric(10,2);
 begin
-  if current_user <> 'postgres' and coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role' then
-    if v_caller is null then
-      raise exception 'Admin authentication required';
-    end if;
-    select coalesce(p.is_admin, false) into v_is_admin
-    from public.profiles p where p.id = v_caller;
-    if not v_is_admin then
+  if coalesce(current_setting('role', true), '') not in ('none', 'postgres', 'service_role') then
+    if not exists (select 1 from public.profiles p where p.id = v_caller and p.is_admin) then
       raise exception 'Forbidden: admin access required';
     end if;
   end if;
-
-  if p_package_code not in ('pkg1', 'pkg2', 'pkg3') then
-    raise exception 'Invalid package_code: %', p_package_code;
-  end if;
+  if p_package_code not in ('pkg1', 'pkg2', 'pkg3') then raise exception 'Invalid package_code: %', p_package_code; end if;
   v_sets := case p_package_code when 'pkg1' then 90 when 'pkg2' then 180 else 360 end;
+  v_package_amount := case p_package_code when 'pkg1' then 1199 when 'pkg2' then 1899 else 3499 end;
+  v_ledger_amount := case when p_amount > 0 then p_amount else v_package_amount end;
 
   if p_user_id is not null then
-    select id, email into v_target_uid, v_target_email
-    from public.profiles where id = p_user_id;
+    select id, email into v_target_uid, v_target_email from public.profiles where id = p_user_id;
   elsif p_email is not null then
-    select id, email into v_target_uid, v_target_email
-    from public.profiles where lower(email) = lower(trim(p_email));
-  else
-    raise exception 'Provide p_email or p_user_id';
+    select id, email into v_target_uid, v_target_email from public.profiles where lower(email) = lower(trim(p_email));
+  else raise exception 'Provide p_email or p_user_id'; end if;
+  if v_target_uid is null then raise exception 'User not found'; end if;
+
+  perform 1 from public.subscriptions where user_id = v_target_uid for update;
+  if nullif(trim(coalesce(p_payment_ref, '')), '') is not null and exists (
+    select 1 from public.payment_ledger l
+    where l.user_id = v_target_uid and l.ref_note = trim(p_payment_ref) and l.status = 'verified'
+  ) then
+    return jsonb_build_object('user_id', v_target_uid, 'email', v_target_email,
+      'plan', p_package_code, 'status', 'active', 'already_granted', true);
   end if;
 
-  if v_target_uid is null then
-    raise exception 'User not found';
-  end if;
-
-  if nullif(trim(coalesce(p_payment_ref, '')), '') is not null
-     and exists (
-       select 1 from public.payment_ledger l
-       where l.user_id = v_target_uid
-         and l.ref_note = trim(p_payment_ref)
-         and l.status = 'verified'
-     ) then
-    return jsonb_build_object(
-      'user_id', v_target_uid,
-      'email', v_target_email,
-      'plan', p_package_code,
-      'status', 'active',
-      'already_granted', true
-    );
+  if nullif(trim(coalesce(p_payment_ref, '')), '') is not null and exists (
+    select 1 from public.payment_ledger l
+    where lower(l.ref_note) = lower(trim(p_payment_ref)) and l.status = 'verified'
+      and l.user_id is distinct from v_target_uid
+  ) then
+    raise exception 'Payment reference already used by another account';
   end if;
 
   v_expires := case when p_days is not null and p_days > 0 then now() + make_interval(days => p_days) else null end;
-
   insert into public.subscriptions
     (user_id, plan, status, starts_at, expires_at, payment_ref, sets_remaining, sets_total, updated_at)
   values (v_target_uid, p_package_code, 'active', now(), v_expires, p_payment_ref, v_sets, v_sets, now())
   on conflict (user_id) do update set
-    plan = excluded.plan,
-    status = 'active',
-    starts_at = now(),
-    expires_at = excluded.expires_at,
+    plan = excluded.plan, status = 'active', starts_at = now(), expires_at = excluded.expires_at,
     payment_ref = excluded.payment_ref,
     sets_remaining = public.subscriptions.sets_remaining + v_sets,
     sets_total = public.subscriptions.sets_total + v_sets,
     updated_at = now();
-
   update public.profiles
-  set plan = p_package_code,
-      sets_remaining = sets_remaining + v_sets,
-      sets_total = sets_total + v_sets
-  where id = v_target_uid;
-
+    set plan = p_package_code,
+        sets_remaining = sets_remaining + v_sets,
+        sets_total = sets_total + v_sets
+    where id = v_target_uid;
   insert into public.payment_ledger
     (user_id, claimed_email, package_code, sets_granted, amount, ref_note, status)
-  values (v_target_uid, v_target_email, p_package_code, v_sets, p_amount, p_payment_ref, 'verified');
-
-  return jsonb_build_object(
-    'user_id', v_target_uid,
-    'email', v_target_email,
-    'plan', p_package_code,
-    'status', 'active',
-    'sets_granted', v_sets,
-    'expires_at', v_expires
-  );
+  values (v_target_uid, v_target_email, p_package_code, v_sets, v_ledger_amount, p_payment_ref, 'verified');
+  return jsonb_build_object('user_id', v_target_uid, 'email', v_target_email,
+    'plan', p_package_code, 'status', 'active', 'sets_granted', v_sets,
+    'amount', v_ledger_amount, 'expires_at', v_expires);
 end;
-$$;
+$function$;
 
 revoke execute on function public.admin_unlock_subscription(text, uuid, text, numeric, text, integer) from public, anon;
 grant execute on function public.admin_unlock_subscription(text, uuid, text, numeric, text, integer) to authenticated;
+
+-- 6f. Payment claims: server price, capped, reference unique across accounts
+CREATE OR REPLACE FUNCTION public.submit_payment_claim(p_package_code text, p_ref_note text, p_amount numeric DEFAULT 0)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare
+  v_uid uuid := (select auth.uid());
+  v_email text;
+  v_ref text := trim(coalesce(p_ref_note, ''));
+  v_id bigint;
+  v_price numeric;
+begin
+  if v_uid is null then raise exception 'Authentication required'; end if;
+  v_price := case p_package_code when 'pkg1' then 1199 when 'pkg2' then 1899 when 'pkg3' then 3499 end;
+  if v_price is null then raise exception 'Invalid package_code: %', p_package_code; end if;
+  if length(v_ref) < 3 or length(v_ref) > 100 then raise exception 'Transaction reference must be 3 to 100 characters'; end if;
+  select email into v_email from public.profiles where id = v_uid;
+  if v_email is null then raise exception 'Profile not found for current user'; end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('claim-user:' || v_uid::text, 0));
+  perform pg_advisory_xact_lock(hashtextextended('claim-ref:' || lower(v_ref), 0));
+
+  select id into v_id from public.payment_ledger where user_id = v_uid and lower(ref_note) = lower(v_ref) limit 1;
+  if v_id is null then
+    if exists (select 1 from public.payment_ledger l
+               where lower(l.ref_note) = lower(v_ref) and l.status in ('pending', 'verified')
+                 and l.user_id is distinct from v_uid) then
+      raise exception 'This transaction reference is already in use';
+    end if;
+    if (select count(*) from public.payment_ledger l
+        where l.user_id = v_uid and l.status = 'pending'
+          and not exists (select 1 from public.payment_ledger v
+                          where v.user_id = v_uid and v.status = 'verified'
+                            and lower(v.ref_note) = lower(l.ref_note))) >= 5 then
+      raise exception 'Too many payment claims waiting for review';
+    end if;
+    insert into public.payment_ledger (user_id, claimed_email, package_code, amount, ref_note, status)
+    values (v_uid, v_email, p_package_code, v_price, v_ref, 'pending')
+    returning id into v_id;
+  end if;
+  return jsonb_build_object('id', v_id, 'status', 'pending', 'package_code', p_package_code, 'ref_note', v_ref);
+end;
+$function$;
+
+revoke execute on function public.submit_payment_claim(text, text, numeric) from public, anon;
+grant execute on function public.submit_payment_claim(text, text, numeric) to authenticated;
+
+-- 6g. Set balance for packages activated by hand
+CREATE OR REPLACE FUNCTION public.initialize_active_package_balance()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  v_package_sets integer;
+  v_package_amount numeric(10,2);
+  v_paid_attempts integer;
+  v_claimed_email text;
+  v_updated integer;
+  v_initialize boolean := false;
+begin
+  if new.status <> 'active' or new.plan not in ('pkg1', 'pkg2', 'pkg3') then
+    return new;
+  end if;
+  v_package_sets := case new.plan when 'pkg1' then 90 when 'pkg2' then 180 else 360 end;
+  v_package_amount := case new.plan when 'pkg1' then 1199 when 'pkg2' then 1899 else 3499 end;
+  if tg_op = 'UPDATE' then
+    if new.sets_total > old.sets_total and new.sets_remaining > old.sets_remaining then return new; end if;
+    v_initialize := new.sets_total = 0;
+    if not v_initialize and new.status = old.status and new.plan = old.plan then return new; end if;
+  else
+    v_initialize := new.sets_total = 0;
+    if not v_initialize then return new; end if;
+  end if;
+
+  if v_initialize then
+    select count(*)::integer into v_paid_attempts
+    from public.test_attempts ta
+    where ta.user_id = new.user_id
+      and ta.payload->>'source' = 'paid'
+      and ta.created_at >= coalesce(new.starts_at, '-infinity'::timestamptz);
+    update public.subscriptions
+    set sets_total = v_package_sets,
+        sets_remaining = greatest(0, v_package_sets - v_paid_attempts)
+    where user_id = new.user_id and sets_total = 0;
+    get diagnostics v_updated = row_count;
+    if v_updated = 0 then return new; end if;
+    update public.profiles
+    set plan = new.plan,
+        sets_total = v_package_sets,
+        sets_remaining = greatest(0, v_package_sets - v_paid_attempts)
+    where id = new.user_id;
+  else
+    update public.subscriptions
+    set sets_total = sets_total + v_package_sets,
+        sets_remaining = sets_remaining + v_package_sets
+    where user_id = new.user_id;
+    update public.profiles
+    set plan = new.plan,
+        sets_total = sets_total + v_package_sets,
+        sets_remaining = sets_remaining + v_package_sets
+    where id = new.user_id;
+  end if;
+
+  select coalesce(p.email, u.email, new.user_id::text || '@unknown.local')
+  into v_claimed_email
+  from auth.users u
+  left join public.profiles p on p.id = u.id
+  where u.id = new.user_id;
+  insert into public.payment_ledger
+    (user_id, claimed_email, package_code, sets_granted, amount, ref_note, status)
+  values (
+    new.user_id,
+    coalesce(v_claimed_email, new.user_id::text || '@unknown.local'),
+    new.plan, v_package_sets, v_package_amount,
+    coalesce(nullif(trim(new.payment_ref), ''), 'Manual activation; payment amount unknown'),
+    'verified'
+  );
+  return new;
+end;
+$function$;
+
+revoke execute on function public.initialize_active_package_balance() from public, anon, authenticated;
+drop trigger if exists initialize_active_package_balance on public.subscriptions;
+CREATE TRIGGER initialize_active_package_balance AFTER INSERT OR UPDATE OF plan, status ON public.subscriptions FOR EACH ROW EXECUTE FUNCTION initialize_active_package_balance();

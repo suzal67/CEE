@@ -23,12 +23,12 @@
          plan(id of last pack), sets(remaining), setsTotal, marks[], streak{last,count},
          history[{id,date,testId,score,max,right,wrong,skipped,answers[],source,freeLeft,setsLeft}] }
      * Deduction happens on SUBMIT (submitTest): free attempts first, then sets.
-     * Other keys: cee_cur, cee_free_used, cee_run_<email>, cee_pay, cee_qa.
-     * Concept only: no server, no real auth, no real payment, sample peers for rank.
+     * Other keys: cee_cur, cee_free_used, cee_run_<email>, cee_qa.
+     * Supabase handles auth, entitlements and scoring. Payment is checked by hand.
 
    COMMON CHANGES
      prices/sets -> PLANS | questions -> TESTS | tabs -> navBar()/showTab()
-     rank peers -> PEERS | WhatsApp number/QR -> paywall()/qrSvg()
+     rank peers -> PEERS | WhatsApp number -> WA
    ===================================================================== */
 "use strict";
 // ---------- storage (localStorage with in-memory fallback) ----------
@@ -203,8 +203,6 @@ function loadTrackedQuestions() {
     });
 }
 
-function isDevMode() { return /[?&]dev\b/.test(location.search); }
-
 function googleSignIn() {
   var b = document.getElementById('gbtn'), err = document.getElementById('lerr');
   if (err) err.textContent = '';
@@ -275,6 +273,19 @@ function loadMcqSet(setCode) {
   });
 }
 
+// The server reveals answers only for submitted tests. Copy them from past reviews
+// so practice, mistake drill and time-leak notes know the correct option.
+function applyReviews() {
+  ((user && user.history) || []).forEach(function (x) {
+    var t = TESTS.filter(function (e) { return e.id === x.testId; })[0];
+    if (!t || !x.review) return;
+    x.review.forEach(function (r) {
+      var q = t.qs.filter(function (item) { return item[5] === r.id; })[0];
+      if (q) { q[3] = r.correct_option; q[4] = r.explanation || ''; }
+    });
+  });
+}
+
 function refreshEntitlement(rerender) {
   if (!sb || !sbUser) return Promise.resolve();
   return sb.rpc('get_my_entitlement').then(function (res) {
@@ -285,7 +296,10 @@ function refreshEntitlement(rerender) {
     user.plan = entitlement.plan || 'trial';
     user.attempts = entitlement.is_paid_active ? 0 : Math.max(0, entitlement.trial_left || 0);
     saveUser();
-    var jobs = [loadMcqSet('t1'), loadTestHistory()];
+    var jobs = [
+      loadMcqSet('t1').catch(function (error) { logSupabaseFailure('load questions', error); }),
+      loadTestHistory()
+    ];
     if (isPaidActive()) {
       jobs.push(sb.rpc('get_my_leaderboard_rank').then(function (r) {
         paidRank = supabaseResult(r, 'get_my_leaderboard_rank');
@@ -302,6 +316,7 @@ function refreshEntitlement(rerender) {
     }
     return Promise.all(jobs);
   }).then(function () {
+    applyReviews();
     if (rerender === 'me') window.showProfile();
     else if (rerender === 'plans') window.showPackages();
     else if (rerender === 'home') window.showDash();
@@ -352,7 +367,6 @@ function logout() {
   }
   else showLogin();
 }
-function resetDemo() { store.set('cee_free_used', 0); user.plan = null; user.sets = 0; user.setsTotal = 0; user.attempts = 5; user.history = []; saveUser(); window.showDash(); }
 
 // ---------- views ----------
 function showLogin() {
@@ -421,23 +435,6 @@ function showDash() {
   h += subjectBars(st) + askCard();
   if (lk) h += paywall(false); else if (!act && user.attempts === 1) h += paywall(true);
   $app.innerHTML = h + navBar('home');
-  var pf = document.getElementById('payf'); if (pf) pf.addEventListener('submit', sendPay);
-}
-
-function qrSvg() {
-  var n = 25, s = 7, seed = 7, cells = '';
-  function r() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
-  function finder(x, y) { return (x < 7 && y < 7) || (x >= n - 7 && y < 7) || (x < 7 && y >= n - 7); }
-  for (var y = 0; y < n; y++) for (var x = 0; x < n; x++) {
-    var on;
-    if (finder(x, y)) {
-      var fx = x % (n - 7 + 0) , lx = x < 7 ? x : x - (n - 7), ly = y < 7 ? y : y - (n - 7);
-      on = lx === 0 || lx === 6 || ly === 0 || ly === 6 || (lx >= 2 && lx <= 4 && ly >= 2 && ly <= 4);
-    } else on = r() > 0.5;
-    if (on) cells += '<rect x="' + x * s + '" y="' + y * s + '" width="' + s + '" height="' + s + '"/>';
-  }
-  var w = n * s;
-  return '<svg viewBox="0 0 ' + w + ' ' + w + '" class="w-40 h-40 rounded-lg" style="background:#fff;padding:8px;box-sizing:content-box" role="img" aria-label="Placeholder eSewa QR code"><g fill="#111">' + cells + '</g></svg>';
 }
 
 function paywall(soft) {
@@ -445,22 +442,22 @@ function paywall(soft) {
     '<h2 class="text-xl font-semibold"><span class="dot"></span>' + (soft ? '4 of 5 free tests used' : nextFreeAt ? 'Next free test in ' + cdHtml() : 'Your package sets are not available') + '</h2>' +
     '<p class="mu mt-1 mb-5">' + (soft ? 'After your last free test you get 1 free test every 24 hours. Buy a set pack to practise without waiting.' : nextFreeAt ? 'Wait for the timer, or buy a set pack to practise now. Each submitted test uses 1 set.' : 'Choose a set pack. Each submitted test uses 1 set.') + '</p><div class="grid gap-4 mb-6">';
   PLANS.forEach(function (p) {
-    h += '<div class="panel plan-card p-4" data-id="' + p.id + '" onclick="selPlan(\'' + p.id + '\')" style="background:var(--panel2)"><i class="tick" aria-hidden="true"></i>' + (p.id === '180' ? '<span class="badge">Most popular</span>' : '') + '<div class="font-semibold">' + p.name + '</div>' +
+    h += '<div class="panel plan-card p-4" data-id="' + p.id + '" onclick="selPlan(\'' + p.id + '\')" style="background:var(--panel2)"><i class="tick" aria-hidden="true"></i>' + (p.id === 'pkg2' ? '<span class="badge">Most popular</span>' : '') + '<div class="font-semibold">' + p.name + '</div>' +
       '<div class="price text-3xl font-bold my-2">Rs <span data-count="' + p.price + '">' + p.price.toLocaleString('en-US') + '</span></div>' +
       '<div class="mu text-sm mb-4">1 set per submitted test. No expiry. About Rs ' + (p.price / p.sets).toFixed(1) + ' per set.</div>' +
-      '<button class="btn shine w-full" onclick="demoUnlock(\'' + p.id + '\')">Demo Unlock ' + p.sets + ' sets</button></div>';
+      '<button class="btn shine w-full" onclick="choosePlan(\'' + p.id + '\')">Pay for ' + p.name + '</button></div>';
   });
   h += '</div>' + payHow() + '</section>';
   return h;
 }
 // Shared "how to pay" block (QR + steps + "Already paid?" form). Used by the paywall and the Packages tab.
 function payHow() {
-  var steps = ['Open eSewa and scan the QR code (this one is a placeholder; replace it with your real eSewa QR).',
+  var steps = ['Ask for our eSewa ID on WhatsApp or by email (buttons below).',
     'Pay <span id="payamt">the exact plan amount</span>.',
     'Take a screenshot of the payment success screen.',
     'Send the screenshot, with your name and email, on WhatsApp or by email (buttons below).',
     'We add the sets to your account after we verify the payment.'];
-  return '<div id="payhow" class="reveal grid gap-6 items-center"><div class="qrw">' + qrSvg() + '</div>' +
+  return '<div id="payhow" class="reveal grid gap-6 items-center">' +
     '<div><h3 class="text-lg font-semibold mb-4">How to pay with eSewa</h3><ol class="tl">' +
     steps.map(function (s, i) { return '<li style="--i:' + i + '">' + s + '</li>'; }).join('') + '</ol>' +
     '<button class="cbtn btn w-full mt-2 flex items-center justify-center gap-2" style="background:var(--ok);color:#06241a;animation-delay:1.5s" onclick="payWhatsApp()">' + ic('chat', 20) + 'WhatsApp +977 ' + WA.suzal.num.slice(3) + '</button>' +
@@ -523,17 +520,16 @@ function showPackages() {
     '<div class="panel p-4 mb-5 flex items-center justify-between gap-3 text-sm">' + statusBarHtml(true) + '<button class="ghost text-xs" style="min-height:36px;padding:.25rem .75rem" onclick="refreshEntitlement(\'plans\')">Refresh</button></div>' +
     '<div class="grid gap-4 mb-6">';
   PLANS.forEach(function (p) {
-    var mine = user.plan === p.id, badge = mine ? 'Your current pack' : p.id === '180' ? 'Most popular' : '';
+    var mine = user.plan === p.id, badge = mine ? 'Your current pack' : p.id === 'pkg2' ? 'Most popular' : '';
     h += '<div class="panel plan-card p-4" data-id="' + p.id + '" onclick="selPlan(\'' + p.id + '\')" style="background:var(--panel2)"><i class="tick" aria-hidden="true"></i>' + (badge ? '<span class="badge">' + badge + '</span>' : '') +
       '<div class="font-semibold">' + p.name + '</div><div class="price text-3xl font-bold my-2">Rs <span data-count="' + p.price + '">' + p.price.toLocaleString('en-US') + '</span></div>' +
       '<ul class="text-sm mb-4 space-y-1"><li class="flex gap-2"><span style="color:var(--ok)">&#10003;</span>' + p.sets + ' full mock tests</li>' +
       '<li class="flex gap-2"><span style="color:var(--ok)">&#10003;</span>No expiry</li>' +
       '<li class="flex gap-2"><span style="color:var(--ok)">&#10003;</span>About Rs ' + (p.price / p.sets).toFixed(1) + ' per set</li></ul>' +
       '<button class="btn shine w-full" onclick="choosePlan(\'' + p.id + '\')">Pay for ' + p.name + '</button>' +
-      '<button class="ghost w-full mt-2 text-sm" onclick="demoUnlock(\'' + p.id + '\')">Demo unlock ' + p.sets + ' sets</button></div>';
+      '</div>';
   });
   $app.innerHTML = h + '</div><section class="panel p-5 mb-8">' + payHow() + '</section>' + navBar('plans');
-  var pf = document.getElementById('payf'); if (pf) pf.addEventListener('submit', sendPay);
 }
 // Remembers the chosen pack for the contact message and jumps to the payment steps.
 function choosePlan(id) {
@@ -541,15 +537,8 @@ function choosePlan(id) {
   var el = document.getElementById('payhow'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-function demoUnlock(id) {
-  if (!isDevMode()) { alert('Manual verification required. Send payment screenshot with your Gmail & package code.'); return; }
-  var p = PLANS.filter(function (x) { return x.id === id; })[0];
-  if (!p) return;
-  user.plan = p.id; user.sets += p.sets; user.setsTotal += p.sets; saveUser(); showDash();
-}
-
 function historyTable() {
-  if (!user.history.length) return '<div class="panel p-5 mu">No attempts yet. Take a mock test and your scores will appear here.<button class="ghost w-full mt-3" onclick="loadSample()">Load sample report</button></div>';
+  if (!user.history.length) return '<div class="panel p-5 mu">No attempts yet. Take a mock test and your scores will appear here.</div>';
   var list = user.history.slice().reverse(), h = '<div class="space-y-3">';
   list.forEach(function (x, i) {
     h += '<div class="panel p-4 hx"' + (i >= 3 ? ' hidden' : '') + '>' +
@@ -633,7 +622,7 @@ function tick() {
 function renderTest() {
   var q = T.t.qs[T.i], n = T.t.qs.length, answered = T.ans.filter(function (a) { return a >= 0; }).length;
   // Compact focus bar: Q number, subject, answered count, timer, submit.
-  var h = '<div class="flex items-center justify-between gap-2 mb-3 sticky top-0 z-20 py-2" style="background:var(--bg)"><div class="text-sm"><b>Q' + (T.i + 1) + '/' + n + '</b> <span class="mu">· ' + q[0] + ' · ' + answered + ' done</span></div>' +
+  var h = '<div class="flex items-center justify-between gap-2 mb-3 sticky top-0 z-20 py-2" style="background:var(--bg)"><div class="text-sm"><b>Q' + (T.i + 1) + '/' + n + '</b> <span class="mu">· ' + esc(q[0]) + ' · ' + answered + ' done</span></div>' +
     '<div class="flex items-center gap-2"><span class="panel px-3 py-1 font-semibold tabular-nums" id="timer" aria-label="Time left">' + fmtTime(Math.round((T.end - Date.now()) / 1000)) + '</span>' +
     '<button class="btn" style="padding:.4rem .9rem" onclick="submitTest(false)">Submit</button></div></div>' +
     '<div class="grid gap-4"><div class="panel p-5">' +
@@ -704,16 +693,17 @@ function submitTest(auto) {
         user.setsTotal = entitlement.sets_total;
         entitlement.can_take_test = !!d.can_take_test;
         user.attempts = d.is_paid_active ? 0 : d.trial_left;
-        user.history.push(entry); saveUser(); store.set(runKey(), null); T = null;
+        user.history.push(entry); applyReviews(); saveUser(); store.set(runKey(), null); T = null;
         window.showResult(entry.id);
       } else {
         if (res && res.error) logSupabaseFailure('submit_and_score_test', res.error);
-        alert((res && res.error && res.error.message) || 'Could not submit test. Check subscription status.');
-        store.set(runKey(), null); T = null; window.showDash();
+        alert(((res && res.error && res.error.message) || 'Could not submit test.') + ' Your answers are saved on this device.');
+        persist(); T = null; window.showDash();
       }
     }).catch(function (error) {
       logSupabaseFailure('submit_and_score_test', error);
-      alert('Network error submitting test. Try again.');
+      alert('Network error submitting test. Your answers are saved on this device.');
+      persist(); T = null; window.showDash();
     });
     return;
   }
@@ -767,22 +757,6 @@ function mistakeCard() {
     (n ? n + ' questions you got wrong.' + (tags ? ' Tagged: ' + tags + '.' : '') : 'No mistakes yet. Take a mock test first.') + '</p>' +
     (n ? '<button class="btn w-full" onclick="startPractice(\'mistakes\')">Drill mistakes →</button>' : '') + '</div>';
 }
-function payStepBar(r) {
-  var cur = r.status === 'approved' ? 3 : 1, names = ['Sent', 'Verifying', 'Credited'];
-  return '<div class="panel p-4 mb-4"><div class="text-sm mb-3">Payment for the ' + esc(r.plan) + ' set pack</div><div class="steps">' + names.map(function (s, i) {
-    return '<span class="st ' + (i < cur ? 'd' : i === cur ? 'a' : '') + '">' + (i < cur ? '✓ ' : '') + s + '</span>' + (i < 2 ? '<i class="' + (i < cur ? 'd' : '') + '"></i>' : '');
-  }).join('') + '</div></div>';
-}
-// Demo data for empty accounts. source "sample" never uses attempts or sets.
-function loadSample() {
-  var t = TESTS[0], secs = [28, 64, 35, 22, 71, 30, 26, 58, 33, 40, 12, 45], wrong = [1, 4, 7, 9], skip = [10], r = 0, w = 0, s = 0;
-  var answers = t.qs.map(function (q, i) { if (skip.indexOf(i) >= 0) { s++; return -1; } if (wrong.indexOf(i) >= 0) { w++; return (q[3] + 1) % q[2].length; } r++; return q[3]; });
-  var now = Date.now();
-  user.history.push({ id: now, date: now - 864e5, testId: t.id, testName: t.name, score: r - w * 0.25, max: t.qs.length, right: r, wrong: w, skipped: s, answers: answers, auto: false,
-    qSec: t.qs.map(function (q, i) { return secs[i % secs.length]; }), source: 'sample' });
-  saveUser(); showResult(now);
-}
-
 // ---------- result & review ----------
 function payNudge() {
   if (planActive(user) || user.attempts > 1) return '';
@@ -864,7 +838,7 @@ function subjectBars(st) {
     var col = !o ? 'var(--line)' : pc >= 70 ? 'var(--ok)' : pc >= 50 ? 'var(--ac)' : 'var(--bad)';
     h += '<div><div class="flex justify-between text-lg mb-1"><span class="font-semibold">' + k + '</span><span>' + (o ? pc + '%' : '–') + '</span></div><div class="bar"><i style="width:' + pc + '%;background:' + col + '"></i></div></div>';
   });
-  return h + '</div>' + (st.n ? '' : '<p class="mu text-sm mt-3">Take a mock test to see your subject performance.</p><button class="ghost w-full mt-3" onclick="loadSample()">Load sample report</button>');
+  return h + '</div>' + (st.n ? '' : '<p class="mu text-sm mt-3">Take a mock test to see your subject performance.</p>');
 }
 function askCard() {
   return '<button class="panel p-5 mt-6 w-full text-left" onclick="showTab(\'ask\')"><div class="flex items-center gap-3 text-xl font-bold">' + ic('chat', 28) + 'Contact us on WhatsApp</div>' +
@@ -876,17 +850,10 @@ function rankTxt(st) {
   if (!paidRank || !paidRank.eligible || !paidRank.rank) return '–';
   return '#' + paidRank.rank + ' of ' + paidRank.total;
 }
-function footerLinks() {
-  var h = '';
-  if (/[?&]dev\b/.test(location.search)) h += '<div class="mt-4 text-center"><button class="ghost text-sm" onclick="resetDemo()">Dev: reset demo (5 attempts, no sets, clear history)</button></div>';
-  return h;
-}
-
 // When free attempts and sets are both 0, every feature except Home, history and profile is locked.
 function showLocked(tab, title) {
   stopTimer(); T = null;
   $app.innerHTML = header() + '<h1 class="text-2xl font-bold">' + title + '</h1><p class="mu mb-4">' + (nextFreeAt ? 'This unlocks with your next free test, or buy a set pack now.' : 'Buy a set pack to unlock everything.') + '</p>' + paywall(false) + navBar(tab);
-  var pf = document.getElementById('payf'); if (pf) pf.addEventListener('submit', sendPay);
 }
 
 // ---------- practice tab ----------
@@ -969,24 +936,9 @@ function askSubmit(e) {
     err.textContent = 'Your question is saved on this device, but cloud sync failed. Check the Console and try again.';
   });
 }
-function adminQA() {
-  var qa = (store.get('cee_qa') || []).filter(function (r) { return r.status === 'pending'; }).reverse();
-  var h = '<h2 class="sec">Student questions for mentors</h2>';
-  if (!qa.length) return h + '<div class="panel p-4 mu">No pending questions.</div>';
-  return h + qa.map(function (r) {
-    return '<div class="panel p-4 mb-3"><div class="text-xs mu">' + esc(r.name) + ' · ' + esc(r.subject) + '</div><p class="font-medium my-2">' + esc(r.text) + '</p>' +
-      '<textarea id="qa-' + r.id + '" rows="2" class="inp" placeholder="Write the mentor answer"></textarea><button class="btn mt-2" onclick="answerQ(' + r.id + ')">Send answer</button></div>';
-  }).join('');
-}
-function answerQ(id) {
-  var t = document.getElementById('qa-' + id).value.trim(); if (t.length < 3) return;
-  var qa = store.get('cee_qa') || [], r = qa.filter(function (x) { return x.id === id; })[0]; if (!r) return;
-  r.answers.push({ by: 'MBBS mentor', text: t }); r.status = 'answered'; store.set('cee_qa', qa); showAdmin();
-}
-
 // ---------- concept features: practice, streak, bookmarks, autosave, payments ----------
 function today(d) { return (d || new Date()).toLocaleDateString('en-CA'); }
-function pool() { var a = []; TESTS.forEach(function (t) { t.qs.forEach(function (q, i) { a.push({ id: t.id + ':' + i, q: q }); }); }); return a; }
+function pool() { var a = []; TESTS.forEach(function (t) { t.qs.forEach(function (q, i) { if (q[3] != null) a.push({ id: t.id + ':' + i, q: q }); }); }); return a; }
 function byId(id) { return pool().filter(function (e) { return e.id === id; })[0]; }
 function seedShuffle(arr, seed) {
   var a = arr.slice();
@@ -1054,7 +1006,7 @@ function practiceSection() {
   function card(t, d, b) { return '<div class="panel p-5 flex flex-col gap-3"><div><div class="font-semibold">' + t + '</div><div class="mu text-sm">' + d + '</div></div>' + b + '</div>'; }
   return '<h2 class="text-xl font-semibold mb-1">Practice</h2><p class="mu text-sm mb-3">Free quick practice with instant answers. It does not use free attempts or sets.</p><div class="grid gap-4 mb-8">' +
     card('Daily 5', '5 questions every day. Streak: ' + st.count + ' day' + (st.count === 1 ? '' : 's') + '.',
-      '<button class="btn" onclick="startPractice(\'daily\')"' + (dailyDone() ? ' disabled>Done today, come back tomorrow' : '>Start daily 5') + '</button>') +
+      '<button class="btn" onclick="startPractice(\'daily\')"' + (!pool().length ? ' disabled>Take a test first' : dailyDone() ? ' disabled>Done today, come back tomorrow' : '>Start daily 5') + '</button>') +
     card('Weak-topic drill', wk ? 'Your lowest subject so far is ' + wk + '.' : 'Take a test and we will find your weakest subject.',
       '<button class="btn" onclick="startPractice(\'weak\')"' + (wk ? '>Practise ' + wk : ' disabled>Take a test first') + '</button>') +
     card('Saved questions', saved ? saved + ' saved for revision.' : 'Save questions from any review or practice.',
@@ -1093,7 +1045,7 @@ function renderPractice() {
     return;
   }
   var it = P.items[P.i], q = it.q;
-  h += '<div class="panel p-5"><div class="flex justify-between gap-3 mb-2"><span class="mu text-sm">' + P.title + ', question ' + (P.i + 1) + ' of ' + P.items.length + ', ' + q[0] + '</span>' + markBtn(it.id) + '</div>' +
+  h += '<div class="panel p-5"><div class="flex justify-between gap-3 mb-2"><span class="mu text-sm">' + P.title + ', question ' + (P.i + 1) + ' of ' + P.items.length + ', ' + esc(q[0]) + '</span>' + markBtn(it.id) + '</div>' +
     '<p class="text-lg font-medium mb-4">' + esc(q[1]) + '</p><div class="space-y-2">';
   q[2].forEach(function (o, k) {
     var cls = P.pick < 0 ? '' : k === q[3] ? ' ok' : k === P.pick ? ' no' : '';
@@ -1112,6 +1064,7 @@ function persist() { if (T) store.set(runKey(), { id: T.t.id, i: T.i, ans: T.ans
 function resumeTest() {
   var r = store.get(runKey()), t = r && TESTS.filter(function (e) { return e.id === r.id; })[0];
   if (!t) { showDash(); return; }
+  if (!t.qs.length) { alert('Questions could not be loaded. Check your connection and reload.'); return; }
   var idm = t.qs.map(function (q) { return q[2].map(function (_, k) { return k; }); });
   T = { t: t, i: r.i, ans: r.ans, flag: r.flag, end: r.end, submissionId: r.submissionId || newClientId(), flt: 'all', prefs: r.prefs || {}, optMap: r.optMap || idm,
     elim: r.elim || t.qs.map(function () { return []; }), qSec: r.qSec || t.qs.map(function () { return 0; }) };
@@ -1124,8 +1077,6 @@ function dashExtras() {
     var left = Math.round((run.end - Date.now()) / 1000);
     h += '<div class="nudge mb-4"><span><span class="dot"></span>Unfinished test: ' + t.name + '. ' + (left > 0 ? fmtTime(left) + ' left.' : 'Time is up.') + '</span><button class="btn" onclick="resumeTest()">' + (left > 0 ? 'Resume test' : 'Submit answers') + '</button></div>';
   }
-  var mine = (store.get('cee_pay') || []).filter(function (r) { return r.email === user.email; }).pop();
-  if (mine && (mine.status === 'pending' || (mine.status === 'approved' && Date.now() - mine.date < 864e5))) h += payStepBar(mine);
   return h;
 }
 function trend() {
@@ -1154,20 +1105,6 @@ function trend() {
   return '<div class="panel p-5 mb-6"><div class="flex items-end justify-between gap-3 mb-3"><div><div class="font-semibold">Score trend</div><div class="mu text-sm">Your last ' + n + ' attempts</div></div>' +
     '<div class="text-right"><div class="text-2xl font-bold leading-none">' + last + '%</div><div class="text-sm mt-1" style="color:' + (d > 0 ? 'var(--ok)' : d < 0 ? 'var(--bad)' : 'var(--mu)') + '">' + (d > 0 ? 'Up ' + d + ' points' : d < 0 ? 'Down ' + (-d) + ' points' : 'No change') + '</div></div></div>' +
     svg + '<div class="mu text-xs mt-1">Each number is the percentage of full marks in that attempt.</div></div>';
-}
-function payForm() {
-  return '<form id="payf" class="mt-4 space-y-2" novalidate><h3 class="font-semibold">Already paid?</h3><div class="flex flex-wrap gap-2"><select id="payplan" class="inp" style="width:auto">' +
-    PLANS.map(function (p) { return '<option value="' + p.id + '">' + p.name + ' (Rs ' + p.price + ')</option>'; }).join('') + '</select>' +
-    '<input id="paynote" class="inp" style="flex:1;min-width:180px" placeholder="eSewa transaction ID"><button class="btn" type="submit">Send for verification</button></div>' +
-    '<p id="payerr" class="text-sm" style="color:var(--bad)" role="alert"></p></form>';
-}
-function sendPay(e) {
-  e.preventDefault();
-  var note = document.getElementById('paynote').value.trim();
-  if (note.length < 3) { document.getElementById('payerr').textContent = 'Enter your eSewa transaction ID so we can verify the payment.'; return; }
-  var reqs = store.get('cee_pay') || [];
-  reqs.push({ id: Date.now(), email: user.email, name: user.name, plan: document.getElementById('payplan').value, note: note, date: Date.now(), status: 'pending' });
-  store.set('cee_pay', reqs); showDash();
 }
 function showAdmin() {
   var h = '<div class="flex flex-wrap items-center justify-between gap-3 mb-4"><h1 class="text-2xl font-bold">Admin: unlock subscription</h1><a class="ghost text-sm" href="' + location.pathname + '">Back to portal</a></div>';
@@ -1240,17 +1177,6 @@ function adminUnlockSubmit(e) {
     msg.style.color = 'var(--bad)'; msg.textContent = error.message || 'Network error. Check the Console and try again.';
   });
 }
-function decidePay(id, ok) {
-  var reqs = store.get('cee_pay') || [], r = reqs.filter(function (x) { return x.id === id; })[0];
-  if (!r) return;
-  r.status = ok ? 'approved' : 'rejected';
-  if (ok && users[r.email]) {
-    var pl = PLANS.filter(function (p) { return p.id === r.plan; })[0];
-    var u = users[r.email]; u.plan = pl.id; u.sets = (u.sets || 0) + pl.sets; u.setsTotal = (u.setsTotal || 0) + pl.sets; store.set('cee_users', users);
-  }
-  store.set('cee_pay', reqs); showAdmin();
-}
-
 // ---------- profile ----------
 var TARGETS = ['MBBS', 'BDS', 'BSc Nursing', 'BPharm', 'BSc MLT', 'BPH / Public Health', 'Not decided'];
 function initials(n) { var p = String(n).trim().split(/\s+/); return esc(((p[0] || '?')[0] + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase()); }
@@ -1307,7 +1233,7 @@ function showProfile(saved) {
     });
     h += '</div>';
   }
-  h += '</div></div></div><div class="mt-6">' + trend() + '<h2 class="sec">Score history</h2>' + historyTable() + '</div>' + footerLinks();
+  h += '</div></div></div><div class="mt-6">' + trend() + '<h2 class="sec">Score history</h2>' + historyTable() + '</div>';
   $app.innerHTML = h + navBar('me');
   document.getElementById('pf').addEventListener('submit', saveProfile);
 }
@@ -1365,7 +1291,7 @@ function showResult(id) {
     var a = rv ? rv.selected_option : x.answers[i];
     var verdict = a < 0 ? 'Skipped' : a === correctIdx ? 'Correct (+1)' : 'Wrong (−0.25)';
     var vc = a < 0 ? 'var(--mu)' : a === correctIdx ? 'var(--ok)' : 'var(--bad)';
-    h += '<div class="panel p-5"><div class="flex justify-between gap-3 mb-2"><span class="mu text-sm">Q' + (i + 1) + ', ' + q[0] + timeChip(x, i) + '</span><span class="flex items-center gap-3"><span class="text-sm font-semibold" style="color:' + vc + '">' + verdict + '</span>' + markBtn(x.testId + ':' + i) + '</span></div>' +
+    h += '<div class="panel p-5"><div class="flex justify-between gap-3 mb-2"><span class="mu text-sm">Q' + (i + 1) + ', ' + esc(q[0]) + timeChip(x, i) + '</span><span class="flex items-center gap-3"><span class="text-sm font-semibold" style="color:' + vc + '">' + verdict + '</span>' + markBtn(x.testId + ':' + i) + '</span></div>' +
       '<p class="font-medium mb-3">' + esc(q[1]) + '</p><div class="space-y-2">';
     q[2].forEach(function (o, k) {
       var cls = k === correctIdx ? ' ok' : (k === a ? ' no' : '');
@@ -1426,6 +1352,5 @@ function readAuthError() {
     });
     return;
   }
-  var cur = store.get('cee_cur');
-  if (isDevMode() && cur && users[cur]) { user = users[cur]; window.showDash(); } else showLogin();
+  showLogin();
 })();
